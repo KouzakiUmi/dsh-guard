@@ -37,9 +37,12 @@ import {
   probeFile,
   putObject,
   readAllEntries,
+  readPluginPrefs,
   recordRollback,
+  sha1Hex,
   trashRelativePath,
   uniqueTrashPath,
+  writePluginPrefs,
 } from '../lib/ledger.js'
 
 const testDir = dirname(fileURLToPath(import.meta.url))
@@ -399,6 +402,37 @@ ok('CLI 级：当前文件等于后轮 after 时 undo 旧轮必须默认 skip（
   assert.match(ran.stdout, /skip/, '动作必须是 skip')
   assert.match(ran.stdout, /轮后已被改动/, '原因必须写明轮后已被改动')
   assert.equal(readFileSync(file, 'utf8'), 'L2-after-后轮成果', '默认 skip 不得把文件恢复成旧轮 before')
+})
+
+// ---------- 14. executePlan：计划后内容漂移 → skip（对齐阶段 B expectedCurrent） ----------
+ok('executePlan：expectedCurrent 与当前不一致时 skip，不覆盖新写入', () => {
+  const file = join(workDir, 'drift.txt')
+  writeFileSync(file, 'planned-current')
+  const hash = putObject(stateDir, Buffer.from('restore-me'))
+  const plannedHash = sha1Hex(Buffer.from('planned-current'))
+  writeFileSync(file, 'changed-after-plan')
+  const actions = executePlan(stateDir, [{
+    path: file,
+    action: 'restore',
+    from: hash,
+    expectedCurrent: { existed: true, hash: plannedHash },
+  }])
+  assert.equal(actions[0].action, 'skip')
+  assert.match(actions[0].reason, /计划后当前内容已变/)
+  assert.equal(readFileSync(file, 'utf8'), 'changed-after-plan')
+})
+
+// ---------- 15. plugin-prefs：落盘供 CLI gc 默认 keep-days ----------
+ok('plugin-prefs：write/read 往返；CLI gc 默认读取 snapshotRetentionDays', () => {
+  writePluginPrefs(stateDir, { snapshotRetentionDays: 0 })
+  assert.equal(readPluginPrefs(stateDir).snapshotRetentionDays, 0)
+  const ran = spawnSync(process.execPath, [cliPath, 'gc', '--state', stateDir, '--root', workDir, '--json'], { encoding: 'utf8' })
+  assert.equal(ran.status, 0, `gc 应成功，实际 ${ran.status}：${ran.stdout}${ran.stderr}`)
+  const payload = JSON.parse(ran.stdout)
+  assert.equal(payload.keepDays, 0, '无 --keep-days 时应读 prefs 的 0，不得回退到内置 14')
+  const override = spawnSync(process.execPath, [cliPath, 'gc', '--state', stateDir, '--root', workDir, '--keep-days', '7', '--json'], { encoding: 'utf8' })
+  assert.equal(override.status, 0)
+  assert.equal(JSON.parse(override.stdout).keepDays, 7)
 })
 
 cleanup()

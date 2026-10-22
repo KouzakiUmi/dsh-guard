@@ -159,6 +159,43 @@ export function initState(stateDir) {
   if (!safeLeaf(stateFile)) safeStateWrite(stateFile, JSON.stringify({ version: 1, createdAt: new Date().toISOString() }) + '\n', { exclusive: true })
 }
 
+/** 插件偏好落盘路径：CLI 离线读取（如 gc --keep-days 默认）。 */
+export function pluginPrefsPath(stateDir) {
+  return join(stateDir, 'plugin-prefs.json')
+}
+
+/**
+ * 写入可被 CLI 读取的插件偏好（仅覆盖给定字段）。
+ * @param {string} stateDir
+ * @param {object} prefs
+ */
+export function writePluginPrefs(stateDir, prefs) {
+  const path = pluginPrefsPath(stateDir)
+  const previous = readPluginPrefs(stateDir)
+  const next = {
+    ...previous,
+    ...(prefs && typeof prefs === 'object' ? prefs : {}),
+    updatedAt: new Date().toISOString(),
+  }
+  // safeStateWrite 对已有文件不 truncate；先删再排他创建，避免短内容残留脏尾。
+  try { unlinkSync(path) } catch (error) { if (error.code !== 'ENOENT') throw error }
+  safeStateWrite(path, JSON.stringify(next) + '\n', { exclusive: true })
+}
+
+/**
+ * 读取插件偏好；文件缺失或损坏时返回空对象。
+ * @param {string} stateDir
+ * @returns {object}
+ */
+export function readPluginPrefs(stateDir) {
+  try {
+    const raw = JSON.parse(readFileSync(pluginPrefsPath(stateDir), 'utf8'))
+    return raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  } catch {
+    return {}
+  }
+}
+
 /**
  * 追加一条账本条目。自动补 `v` 与 `ts`；账本 append-only，
  * 本函数只追加一行，绝不改写或删除已有内容。
@@ -554,19 +591,23 @@ export function planRollback(stateDir, sessionId, turn, options = {}) {
       actions.push({ path, action: 'skip', from: before.hash ?? null, reason })
       continue
     }
+    const expectedCurrent = probe.existed === null ? null : {
+      existed: probe.existed,
+      hash: probe.existed ? sha1Hex(probe.buffer) : 'absent',
+    }
     if (before.existed) {
       try {
         if (before.hash === null || readObject(stateDir, before.hash) === null) {
           actions.push({ path, action: 'skip', from: before.hash ?? null, reason: '对象缺失' })
         } else {
-          actions.push({ path, action: 'restore', from: before.hash })
+          actions.push({ path, action: 'restore', from: before.hash, expectedCurrent })
         }
       } catch {
         actions.push({ path, action: 'skip', from: before.hash ?? null, reason: '对象损坏或无法读取' })
       }
     } else {
       // before 时文件不存在 → 回滚 = 把新建的文件收进回收站
-      actions.push({ path, action: 'trash', from: null })
+      actions.push({ path, action: 'trash', from: null, expectedCurrent })
     }
   }
   return { session: sessionId, turn, actions }
@@ -655,21 +696,32 @@ export function executePlan(stateDir, actions) {
       if (probe.existed === null) {
         throw probe.error instanceof Error ? probe.error : new Error(String(probe.error))
       }
+      // 计划→执行之间的改动：与阶段 B runActions 同口径，默认 skip（不覆盖新写入）。
+      if (action.expectedCurrent) {
+        const currentHash = probe.existed === false ? 'absent' : (probe.buffer ? sha1Hex(probe.buffer) : null)
+        if (probe.existed !== action.expectedCurrent.existed || currentHash !== action.expectedCurrent.hash) {
+          action.action = 'skip'
+          action.reason = '计划后当前内容已变'
+          continue
+        }
+      }
       if (probe.existed) {
         // 备份：卷标识保留盘符；目标已存在则加序号，绝不覆盖已有备份
         const trashFile = uniqueTrashPath(join(trashDir, trashRelativePath(action.path)))
-        mkdirSync(dirname(trashFile), { recursive: true })
+        safeMkdir(dirname(trashFile))
         try {
           renameSync(action.path, trashFile) // 同盘改名
         } catch {
-          copyFileSync(action.path, trashFile) // 跨盘退化为复制+删除
+          copyFileSync(action.path, trashFile, constants.COPYFILE_EXCL) // 跨盘：排他复制
           unlinkSync(action.path)
         }
         movedTo = trashFile
+        action.backup = trashFile
       }
       if (action.action === 'restore') {
-        mkdirSync(dirname(action.path), { recursive: true })
-        writeFileSync(action.path, buffer)
+        safeMkdir(dirname(action.path))
+        // 排他创建：避免 TOCTOU 覆盖并发新建的文件（对齐阶段 B / GUI）。
+        writeFileSync(action.path, buffer, { flag: 'wx', mode: 0o600 })
         movedTo = null // 恢复成功，备份正常留在 trash
       }
       // action === 'trash'：上面已把文件移走，此处无需再做
@@ -680,15 +732,17 @@ export function executePlan(stateDir, actions) {
         // 已搬走又失败：必须写明去向并尽力搬回，不得报成普通 skip（契约第 7 节）
         reason += '；原路径已移入 trash'
         try {
-          renameSync(movedTo, action.path)
-          reason += '，已搬回原位'
-        } catch (backError) {
+          if (probeFile(action.path).existed !== false) throw new Error('恢复目标已存在或不可读')
           try {
-            copyFileSync(movedTo, action.path)
-            reason += '，已复制回原位（备份仍留 trash）'
+            renameSync(movedTo, action.path)
+            action.backup = null
+            reason += '，已搬回原位'
           } catch {
-            reason += `，搬回失败，备份在 ${movedTo}（${backError && backError.message ? backError.message : backError}）`
+            copyFileSync(movedTo, action.path, constants.COPYFILE_EXCL)
+            reason += '，已复制回原位（备份仍留 trash）'
           }
+        } catch (backError) {
+          reason += `，搬回失败，备份在 ${movedTo}（${backError && backError.message ? backError.message : backError}）`
         }
       }
       action.reason = reason

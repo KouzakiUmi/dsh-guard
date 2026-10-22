@@ -297,13 +297,14 @@ export function resolveBoundary(entries, target) {
   if (snapshots.length === 0) return null
   const wanted = Number.isFinite(target.step) ? target.step : undefined
 
+  // 显式 --step：只接受精确命中。缺失时返回 null，禁止静默拓宽到更早步（避免撤错范围）。
   if (wanted !== undefined) {
     const exact = snapshots.find((entry) => entry.step === wanted)
-    if (exact !== undefined) {
-      return { tree: exact.tree, ref: boundaryRefName(target.session, target.turn, exact.step, BOUNDARY_PHASE.START), source: 'step-start', step: exact.step }
-    }
+    if (exact === undefined) return null
+    return { tree: exact.tree, ref: boundaryRefName(target.session, target.turn, exact.step, BOUNDARY_PHASE.START), source: 'step-start', step: exact.step }
   }
 
+  // 未给 step：退化到该轮最早步级 start，再退化到轮级。
   const stepLevel = snapshots
     .filter((entry) => Number.isFinite(entry.step) && entry.step >= 0)
     .sort((a, b) => a.step - b.step)

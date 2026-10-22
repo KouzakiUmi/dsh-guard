@@ -1,4 +1,4 @@
-// Real installed alpha.1 Cordis Loader + Typert Registry/Gateway. No listener/model/profile install.
+// Real installed Cordis Loader + Typert Registry/Gateway (+ remoteAccess). No listener/model/profile install.
 import './bootstrap.mjs'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
@@ -7,9 +7,9 @@ import { join, isAbsolute } from 'node:path'
 import { installedPath } from './bootstrap.mjs'
 import { readAllEntries } from '../lib/ledger.js'
 const audit = await import('../lib/index.js')
-const [{ Context }, { Loader }, { mountRootInclude }, { TypertRegistry }, { TypertGatewayService }] = await Promise.all([
+const [{ Context }, { Loader }, { mountRootInclude }, { TypertRegistry }, { default: RemoteAccessService }, { TypertGatewayService }] = await Promise.all([
   import('@deepseek-ai/cordis'), import('@deepseek-ai/cordis-plugin-loader'), import('@deepseek-ai/dsh-app-boot'),
-  import('@deepseek-ai/dsh-typert-registry'), import('@deepseek-ai/dsh-api-gateway'),
+  import('@deepseek-ai/dsh-typert-registry'), import('@deepseek-ai/dsh-api-remote-access'), import('@deepseek-ai/dsh-api-gateway'),
 ])
 const root = mkdtempSync(join(tmpdir(), 'dsh-rollback-integration-'))
 assert.ok(isAbsolute(root) && root.includes('dsh-rollback-integration-'))
@@ -38,7 +38,9 @@ try {
   ctx.reflect.provide('tools', {})
   ctx.reflect.provide('sessionController', fakeSessionController)
   ctx.reflect.provide('agents', fakeAgents)
+  // 0.2.1-rc.*：TypertGatewayService 注入 typert + remoteAccess；缺 remoteAccess 时服务永不挂载。
   await ctx.plugin(TypertRegistry).await()
+  await ctx.plugin(RemoteAccessService).await()
   await ctx.plugin(TypertGatewayService).await()
   await ctx.plugin(Loader).await(); ctx.loader.builtins.audit = audit
   await mountRootInclude(ctx, configPath, patch); await ctx.loader.await()
@@ -49,7 +51,14 @@ try {
     assert.ok(descriptor, method); assert.equal(descriptor.invocation.kind, 'direct')
     assert.equal(descriptor.parameters.length, method === 'read' ? 0 : 1)
   }
-  const rpc = (method, request) => ctx.typertGateway.invoke({ namespace: 'auditRollback', method, args: method === 'read' ? {} : { request } })
+  // 0.2.1-rc.*：Gateway.invoke 要求 live Peer；owner 身份跳过 remoteAccess 判定。
+  const ownerPeer = { principal: { kind: 'owner' }, signal: new AbortController().signal }
+  const rpc = (method, request) => ctx.typertGateway.invoke({
+    namespace: 'auditRollback',
+    method,
+    args: method === 'read' ? {} : { request },
+    peer: ownerPeer,
+  })
   assert.equal((await rpc('read')).plugin, 'dsh-audit-rollback')
   console.log('PASS real Loader ACTIVE / reflection service / four strict descriptors / Gateway read')
   const file = join(root, 'target.txt'), session = { id: 'integration-session', header: { cwd: root } }

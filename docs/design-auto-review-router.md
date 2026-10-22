@@ -33,7 +33,8 @@ patch 只能改 loader 配置，改不了代码逻辑。
 
 - 不修改安装树、不打补丁、不做 ASAR 操作。
 - 不替换官方权限选择器、不自动选择 Auto 或改审批策略。本包在「设置→内置插件」提供审查配置；0.2.2 的路由从 DSH 官方已配置模型目录选择，不再提供 provider/model 文本输入。
-- 不实现"记住授权 / allow-always"（官方审批 seam 不支持；不要臆造）。
+- 不实现跨重启的持久 "allow-always"。进程内目录授权记忆（`grant-store`）是**询问抑制器**：仅在人工 `allowed-once` 之后、同目录同类别 medium 风险下少打扰；高危/敏感路径仍每次询问；重启清空。
+- 人工回退走官方 `approval.request`（带超时 signal），**不是**向 `tools/pre-execute` 返回 `{ kind: 'ask' }`（后者仅作文案拼装残留）。
 
 ---
 

@@ -93,7 +93,7 @@ await test('ref 名转写安全且形状固定', async () => {
   assert(boundaryRefName(SESSION, 3, -1, 'end').endsWith('t3s-1-end'), '轮级 end ref 名不符')
 })
 
-await test('三档退化：精确 step → 最小 step → 轮级', async () => {
+await test('边界定位：精确 step 命中；显式缺失不回退；未给 step 才退化', async () => {
   const entries = [
     { kind: BOUNDARY_KIND.SNAPSHOT, session: SESSION, turn: 7, step: 2, phase: 'start', tree: 'a'.repeat(40) },
     { kind: BOUNDARY_KIND.SNAPSHOT, session: SESSION, turn: 7, step: 4, phase: 'start', tree: 'b'.repeat(40) },
@@ -102,8 +102,7 @@ await test('三档退化：精确 step → 最小 step → 轮级', async () => 
   assert(exact.tree === 'b'.repeat(40) && exact.source === 'step-start', '精确 step 应命中')
   const smallest = resolveBoundary(entries, { session: SESSION, turn: 7 })
   assert(smallest.tree === 'a'.repeat(40), '未给 step 时应取最小 step')
-  const fallback = resolveBoundary(entries, { session: SESSION, turn: 7, step: 99 })
-  assert(fallback.tree === 'a'.repeat(40), 'step 不存在时应退化到最小 step')
+  assert(resolveBoundary(entries, { session: SESSION, turn: 7, step: 99 }) === null, '显式 step 缺失时不得静默退化')
   const turnLevel = resolveBoundary([
     { kind: BOUNDARY_KIND.SNAPSHOT, session: SESSION, turn: 8, step: TURN_LEVEL_STEP, phase: 'start', tree: 'c'.repeat(40) },
   ], { session: SESSION, turn: 8 })

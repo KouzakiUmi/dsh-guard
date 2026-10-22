@@ -32,6 +32,7 @@ import {
 } from './ledger.js'
 import { BOUNDARY_REF_PREFIX, canonicalRoot, captureTree, readBlob, readTreeEntry, toRelPath, writeBoundaryRef } from './snapshot.js'
 import { BOUNDARY_KIND, PLAN_ACTION, gitBlobOid, planBoundaryRollback, readCurrentFile, sessionKeyOf } from './boundary.js'
+import { readRecoveredPrompt, writeRecoveredPrompt } from './recovered-prompts.js'
 
 /** 单次恢复允许读取的最大 blob（超过即 skip，不把超大对象拉进内存）。 */
 export const DEFAULT_BLOB_MAX_BYTES = 64 * 1024 * 1024
@@ -313,7 +314,25 @@ export async function executeBoundaryRollback(options) {
     else counted.skip += 1
   }
 
-  return { ...base, ok: true, applied: apply, preTree, postTree, preTreeRef, postTreeRef, actions, counted, changed, ledgerOk }
+  // 真正改文件后刷新 recovered-prompts（契约 §10.6 第 7 条）：保留 turn/start 已落盘的正文。
+  let recoveredPrompt = null
+  if (apply && changed > 0) {
+    const existing = readRecoveredPrompt(options.stateDir, options.session, options.turn)
+    recoveredPrompt = writeRecoveredPrompt(options.stateDir, {
+      sessionId: options.session,
+      turn: options.turn,
+      text: existing,
+      meta: {
+        source: 'undo-to',
+        note: existing ? 'files rolled back; copy prompt to resend' : 'no captured prompt; files rolled back only',
+      },
+    })
+  }
+
+  return {
+    ...base, ok: true, applied: apply, preTree, postTree, preTreeRef, postTreeRef, actions, counted, changed, ledgerOk,
+    recoveredPrompt,
+  }
 }
 
 /**

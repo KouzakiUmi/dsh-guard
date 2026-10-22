@@ -13,3 +13,5 @@
         temperature: 0
         timeoutMs: 20000
         logDecisions: true
+        manualFallback: true
+        manualApprovalTimeoutMs: 60000

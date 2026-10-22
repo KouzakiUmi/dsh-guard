@@ -27,14 +27,16 @@ import {
   readAllEntries,
   resolveStateDir,
   sha1Hex,
+  writePluginPrefs,
 } from './ledger.js'
 
 import { readConfigValues } from './config.js'
 import { createRollbackApi, DEFAULT_CAPTURE_TOOLS } from './rollback-preview.js'
 import { rollbackDescriptors, rollbackMethods } from './rollback-remote.js'
 // 阶段 B：边界快照与归属（纯 node 库层，不依赖 Cordis）
-import { TURN_LEVEL_STEP, captureBoundary, recordAttribution, resolveRootFromLedger } from './boundary.js'
-import { shadowStats, workspaceKey } from './snapshot.js'
+import { TURN_LEVEL_STEP, BOUNDARY_KIND, captureBoundary, recordAttribution, resolveRootFromLedger } from './boundary.js'
+import { extractLatestUserPrompt, writeRecoveredPrompt } from './recovered-prompts.js'
+import { gcShadow, listBoundaryRefs, shadowStats, workspaceKey } from './snapshot.js'
 export { Config } from './config.js'
 
 export const name = 'audit-rollback'
@@ -528,6 +530,21 @@ export function apply(ctx, rawConfig) {
   /** 阶段 B 运行态：熔断标志与最近一次自动排除（供 status 只读展示）。 */
   const snapshotRuntime = { fused: null, lastAutoExcluded: [] }
   runtimeByCtx.set(ctx, { readConfig, stateReady, initError, snapshotRuntime })
+  const persistPrefs = () => {
+    if (stateReady !== true) return
+    try {
+      const live = readConfig()
+      writePluginPrefs(live.stateDir, { snapshotRetentionDays: live.snapshotRetentionDays })
+      // scheduleRetentionGc 在串行队列建好后挂上；此处若尚未就绪则跳过。
+      scheduleRetentionGc?.(live)
+    } catch (error) {
+      ctx.logger.warn(`[audit-rollback] 写入 plugin-prefs 失败: ${error && error.message ? error.message : error}`)
+    }
+  }
+  /** @type {null | ((cfg: object) => void)} */
+  let scheduleRetentionGc = null
+  persistPrefs()
+  ctx.on?.('loader/volatile-update', persistPrefs)
   if (typeof ctx.inject === 'function') {
     ctx.inject(['settings'], (scope) => scope.effect(() => scope.settings.configure({ auto: false }, ctx.fiber)))
   }
@@ -574,8 +591,8 @@ export function apply(ctx, rawConfig) {
    * 对本轮所有已捕获路径补做 capture/after（整轮只做一次，契约第 6.4 条）。
    * 权威 after 只在 turn/end 采集（MEDIUM-5）：agent/turn-stopping 之后核心仍可
    * 继续 next step 并落盘（现场 agent-loop 在 stopping 后才 append turn/end），
-   * 在 stopping 采集会把后像记成中间态；abort 而没有 turn/end 的轮次，恢复侧
-   * 本来就以 TURN_NOT_ENDED 拒绝（fail-closed），不需要提前兜底。
+   * 在 stopping 采集会把后像记成中间态。会话销毁（session/disposed）会走同一套
+   * 收尾：补 after + turn/end(aborted)，避免账本未收尾导致 GUI 永久 ACTIVE_SESSION_TURN。
    */
   function captureAfterOnce(sessionId, slot) {
     if (slot.state === null || slot.state.afterDone) return
@@ -656,6 +673,45 @@ export function apply(ctx, rawConfig) {
     snapshotChain = snapshotChain.then(task, task)
     return snapshotChain
   }
+
+  let retentionGcScheduled = false
+  /** 加载后异步跑一次影子库 gc（apply）；串行队列、失败只 warn，不挡加载。 */
+  scheduleRetentionGc = (cfg) => {
+    if (cfg.gitSnapshot !== true || stateReady !== true || retentionGcScheduled) return
+    retentionGcScheduled = true
+    enqueueSnapshot(async () => {
+      if (snapshotDisposed || snapshotRuntime.fused !== null) return
+      try {
+        const entries = readAllEntries(cfg.stateDir)
+        const root = resolveRootFromLedger(entries, {})
+        if (typeof root !== 'string' || root.length === 0) return
+        const keepDays = Number.isSafeInteger(cfg.snapshotRetentionDays) && cfg.snapshotRetentionDays >= 0
+          ? cfg.snapshotRetentionDays
+          : DEFAULT_SNAPSHOT_RETENTION_DAYS
+        const listed = await listBoundaryRefs({ stateDir: cfg.stateDir, root })
+        if (listed.ok !== true) return
+        const result = await gcShadow({
+          stateDir: cfg.stateDir,
+          root,
+          keepDays,
+          apply: true,
+          timeoutMs: cfg.snapshotTimeoutMs,
+        })
+        if (result.ok !== true) {
+          ctx.logger.warn(`[audit-rollback] 保留策略 gc 失败：${result.reason ?? 'unknown'}`)
+          return
+        }
+        if ((result.deleted?.length ?? 0) > 0) {
+          ctx.logger.info(
+            `[audit-rollback] 保留策略 gc：删除 ${result.deleted.length} 个过期边界 ref（keepDays=${keepDays}）`,
+          )
+        }
+      } catch (error) {
+        ctx.logger.warn(`[audit-rollback] 保留策略 gc 异常：${error && error.message ? error.message : error}`)
+      }
+    })
+  }
+  scheduleRetentionGc(readConfig())
 
   /**
    * 待配对的 start 快照。**键必须含 (turn, step)**：只按 sessionId 配对时，
@@ -805,6 +861,17 @@ export function apply(ctx, rawConfig) {
         slot.state = createTurnState()
         slot.config = readConfig()
         appendEntry(slot.config.stateDir, { kind: 'turn/start', session: id, turn, cwd: cwdOf(session) ?? '' })
+        // 尽力落盘本轮用户提示，供日后 undo-to / 复制重发（契约 §10.6 第 7 条）。
+        const promptText = extractLatestUserPrompt(session)
+        slot.promptText = promptText
+        if (promptText) {
+          const saved = writeRecoveredPrompt(slot.config.stateDir, {
+            sessionId: id, turn, text: promptText, meta: { source: 'turn/start' },
+          })
+          if (saved.ok !== true) {
+            ctx.logger.warn(`[audit-rollback] 写入 recovered-prompt 失败: ${saved.reason}`)
+          }
+        }
         scheduleShadowBoundary({ cfg: slot.config, session, sessionId: id, turn, step: TURN_LEVEL_STEP, phase: 'start' })
       } else if (event.type === 'step/start' || event.type === 'step/end') {
         // 阶段 B：步级边界（只有 per-step 模式会真的落快照，由 scheduleShadowBoundary 判定）
@@ -863,8 +930,104 @@ export function apply(ctx, rawConfig) {
     }
   })
 
+  /** 账本中该会话尚未 turn/end 的轮号（升序）。会话销毁时用来补收尾，避免 ACTIVE_SESSION_TURN 永久锁死 GUI。 */
+  function openTurnsOf(sessionId) {
+    const starts = new Map()
+    const ends = new Set()
+    for (const entry of readAllEntries(readConfig().stateDir)) {
+      if (entry.session !== sessionId || !Number.isFinite(entry.turn)) continue
+      if (entry.kind === 'turn/start') starts.set(entry.turn, true)
+      else if (entry.kind === 'turn/end') ends.add(entry.turn)
+    }
+    return [...starts.keys()].filter((turn) => !ends.has(turn)).sort((a, b) => a - b)
+  }
+
+  /**
+   * 停止联动（契约 §10.8 / B5）：固化 abort 条、可选中断点快照，再按档位提示或自动 undo-to。
+   * 失败只 warn，不得抛出影响会话销毁。
+   */
+  function handleAbortLinkage({ cfg, session, sessionId, turn, promptText }) {
+    const root = cwdOf(session) ?? ''
+    try {
+      appendEntry(cfg.stateDir, {
+        kind: BOUNDARY_KIND.ABORT,
+        session: sessionId,
+        root: root || null,
+        turn,
+        step: TURN_LEVEL_STEP,
+        at: new Date().toISOString(),
+        tree: null,
+      })
+    } catch (error) {
+      ctx.logger.warn(`[audit-rollback] 写入 abort 条失败: ${error && error.message ? error.message : error}`)
+    }
+    if (promptText) {
+      writeRecoveredPrompt(cfg.stateDir, {
+        sessionId, turn, text: promptText, meta: { source: 'abort', note: 'turn interrupted' },
+      })
+    }
+    const stageB = cfg.gitSnapshot === true && typeof root === 'string' && root.length > 0
+    const undoCmd = stageB
+      ? `audit-rollback undo-to ${sessionId} ${turn} --apply`
+      : `audit-rollback undo ${sessionId} ${turn} --apply`
+    // 会话内自动改文件会破坏 DSH session epoch / 投影一致性，不符合设计。
+    // `auto` 档位保留配置兼容，运行时一律降级为 prompt（只提示 CLI，不改文件）。
+    let mode = cfg.rollbackOnAbort
+    if (mode === 'auto') {
+      ctx.logger.warn(
+        '[audit-rollback] rollbackOnAbort=auto 已降级为 prompt：会话内自动回滚会破坏 session epoch，请用离线 CLI',
+      )
+      mode = 'prompt'
+    }
+    if (mode === 'prompt') {
+      const tip = `本轮已中断；回滚到本轮之前（离线 CLI，勿在会话内自动执行）：${undoCmd}`
+      ctx.logger.info(`[audit-rollback] ${tip}`)
+      try {
+        appendEntry(cfg.stateDir, { kind: 'note', text: tip })
+      } catch { /* 提示失败不阻断 */ }
+    }
+    if (stageB) {
+      // 中断点快照：reason=abort；不写归属（无配对 start 时也不猜）。
+      scheduleBoundarySnapshot({
+        cfg, root, sessionId, turn, step: TURN_LEVEL_STEP, phase: 'end', eventAt: Date.now(),
+      })
+    }
+  }
+
   const offDisposed = ctx.on('session/disposed', (session) => {
     const id = sessionIdOf(session)
+    const slot = sessions.get(id)
+    // 会话销毁往往没有 turn/end（Stop / 关会话）。先尽量补 after + turn/end，
+    // 否则账本里未收尾的 turn/start 会让 GUI 整会话永久 ACTIVE_SESSION_TURN。
+    try {
+      if (slot && slot.state !== null && slot.turn >= 0) {
+        const abortedTurn = slot.turn
+        const abortedCfg = slot.config
+        const promptText = slot.promptText ?? null
+        captureAfterOnce(id, slot)
+        appendEntry(slot.config.stateDir, {
+          kind: 'turn/end',
+          session: id,
+          turn: slot.turn,
+          captured: slot.state.capturedPaths.size,
+          aborted: true,
+        })
+        slot.state = null
+        handleAbortLinkage({
+          cfg: abortedCfg, session, sessionId: id, turn: abortedTurn, promptText,
+        })
+      }
+      for (const turn of openTurnsOf(id)) {
+        const captured = recoverTurnEnd(id, turn)
+        if (captured !== null) {
+          ctx.logger.warn(
+            `[audit-rollback] 会话销毁时补收尾轮次 ${id}/${turn}（补写 ${captured} 个后像）`,
+          )
+        }
+      }
+    } catch (error) {
+      ctx.logger.warn(`[audit-rollback] session/disposed 收尾失败: ${error && error.message ? error.message : error}`)
+    }
     // 会话销毁时同清未配对的 start 残留（否则后续 end 可能配到已消失会话的树）
     enqueueSnapshot(() => {
       for (const key of pendingKeysOf(id)) pendingBoundaries.delete(key)

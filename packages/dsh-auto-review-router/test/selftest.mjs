@@ -595,8 +595,11 @@ await checkAsync('放行后授权生效、撤销后失效（集成）', async ()
     `同目录第二次调用不应再询问（实际多出 ${ctx.calls.approvals.length - before} 次）`)
 
   // 撤销
+  const one = queryGrants(ctx, { revoke: true, dir: listed.grants[0].dir, opClass: listed.grants[0].opClass })
+  assert(one.revoked === true, '单条撤销必须成功')
+  assert(one.grants.length === listed.grants.length - 1, '单条撤销只删一条')
   const revoked = queryGrants(ctx, { revoke: true })
-  assert(revoked.revoked === true, '撤销必须成功')
+  assert(revoked.revoked === true, '全部撤销必须成功')
   assert(revoked.grants.length === 0, '撤销后不得残留')
   assert(queryGrants(ctx).grants.length === 0, '撤销后列表为空')
 })

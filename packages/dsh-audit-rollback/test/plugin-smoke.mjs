@@ -180,6 +180,49 @@ await ok('插件重载后收到迟到的 turn/end 时，补写后像与 turn/end
   for (const dispose of reloadDisposers) dispose()
 })
 
+// ---- 会话销毁补收尾：未 turn/end 的轮次不得永久锁死 GUI ----
+await ok('session/disposed 对未收尾轮次补写 after 与 turn/end(aborted)', async () => {
+  const openFile = join(workDir, 'disposed.txt')
+  writeFileSync(openFile, '销毁前')
+  const openSession = { id: 'dispose-session', header: { cwd: workDir } }
+  const disposeHandlers = new Map()
+  const disposeDisposers = []
+  const disposeCtx = {
+    logger: { info: () => {}, warn: () => {} },
+    on: (eventName, handler) => { disposeHandlers.set(eventName, handler); return () => disposeHandlers.delete(eventName) },
+    get: () => undefined,
+    effect: (fn) => { const dispose = fn(); if (typeof dispose === 'function') disposeDisposers.push(dispose) },
+  }
+  apply(disposeCtx, {})
+  disposeHandlers.get('session/event')(openSession, { type: 'turn/start', data: { turn: 3 } })
+  await disposeHandlers.get('tools/pre-execute')({
+    name: 'write',
+    arguments: { path: 'disposed.txt', content: '销毁后' },
+    callId: 'dispose-call',
+    agent: { session: openSession },
+  }, async () => {
+    writeFileSync(openFile, '销毁后')
+    return {}
+  })
+  // 故意不发 turn/end，直接销毁会话。
+  disposeHandlers.get('session/disposed')(openSession)
+
+  const stateDir = join(fakeHome, 'audit-rollback')
+  const entries = readAllEntries(stateDir).filter((e) => e.session === 'dispose-session')
+  const end = entries.find((e) => e.kind === 'turn/end' && e.turn === 3)
+  assert.ok(end, 'disposed 必须补 turn/end')
+  assert.equal(end.aborted, true, '销毁收尾的 turn/end 应标记 aborted')
+  const after = entries.find((e) => e.kind === 'capture' && e.phase === 'after' && e.turn === 3)
+  assert.ok(after, 'disposed 必须补 after')
+  assert.equal(after.hash, sha1Hex(Buffer.from('销毁后')))
+
+  const api = createRollbackApi(stateDir, { assertSession: async () => {} })
+  const row = (await api.changedFiles({ sessionId: 'dispose-session' })).rows[0]
+  assert.notEqual(row.reason, 'ACTIVE_SESSION_TURN', `收尾后不得再报 ACTIVE_SESSION_TURN，实际 reason=${row.reason}`)
+  assert.equal(row.canRestore, true, `收尾后应可恢复，实际 reason=${row.reason}`)
+  for (const dispose of disposeDisposers) dispose()
+})
+
 // ---- 清理：effect 返回的 disposer 可调用、不抛错 ----
 await ok('ctx.effect 注册的清理函数可执行', () => {
   for (const dispose of cleanups) dispose()

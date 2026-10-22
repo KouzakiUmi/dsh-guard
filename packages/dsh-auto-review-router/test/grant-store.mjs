@@ -371,6 +371,24 @@ try {
     ok('第三轮 MEDIUM-4 凭据文件名纳入保护')
   }
 
+  // ── 单条撤销 ────────────────────────────────────────────────────
+  {
+    const s = store('revoke-one')
+    const d = dir('revoke-one')
+    const a = file(join(d, 'a.js'))
+    const b = file(join(d, 'b.js'))
+    assert.equal(s.remember(a, 'edit', evidence).ok, true)
+    assert.equal(s.remember(b, 'create', evidence).ok, true)
+    assert.equal(s.list().length, 2)
+    assert.equal(s.revokeOne(s.list()[0].dir, 'edit'), true)
+    assert.equal(s.list().length, 1)
+    assert.equal(s.list()[0].opClass, 'create')
+    assert.equal(s.revokeOne(s.list()[0].dir, 'create'), true)
+    assert.equal(s.list().length, 0)
+    assert.equal(s.revokeOne(d, 'edit'), false, '不存在的条目不得谎报成功')
+    ok('单条撤销 revokeOne')
+  }
+
   console.log(`grant-store: ${passed} 组场景通过`)
 } finally {
   rmSync(root, { recursive: true, force: true })

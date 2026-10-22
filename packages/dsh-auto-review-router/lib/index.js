@@ -9,7 +9,14 @@ import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { Config, DEFAULT_CONFIG, normalizeConfig } from './config.js'
 import { createApprovalHistory, parseHistoryRequest, parseHistoryResult } from './approval-history.js'
 import { createGrantStore, targetPathOf, operationClassOf } from './grant-store.js'
+import {
+  parseGrantsRequest,
+  parseGrantsResult,
+  parseRouterStatus,
+  statusCodec,
+} from './remote-codecs.js'
 export { Config, DEFAULT_CONFIG, normalizeConfig }
+export { parseGrantsRequest, parseGrantsResult, parseRouterStatus } from './remote-codecs.js'
 import {
   absoluteCwd,
   buildReviewContext,
@@ -51,31 +58,44 @@ const CONFLICT_WARN = '官方 dsh-experimental-auto-review 已注册 Auto，本�
  *
  * 撤销不改变任何权限，只让后续调用重新询问。
  */
-export function queryGrants(ctx, { revoke = false } = {}) {
+export function queryGrants(ctx, { revoke = false, dir, opClass } = {}) {
   const live = ctx !== null && typeof ctx === 'object' ? runtimeByCtx.get(ctx) : undefined
   const store = live?.grants ?? null
   if (store === null) {
     return { available: false, reason: 'store-unavailable', grants: [], revoked: false }
   }
-  if (revoke) {
-    let ok = false
-    try { ok = store.clear() === true } catch { ok = false }
-    if (!ok) return { available: true, reason: 'revoke-failed', grants: [], revoked: false }
-    return { available: true, reason: null, grants: [], revoked: true }
-  }
-  let grants = []
-  try { grants = store.list() } catch { grants = [] }
-  return {
-    available: true,
-    reason: null,
-    revoked: false,
-    grants: grants.map(grant => ({
+  const listGrants = () => {
+    let grants = []
+    try { grants = store.list() } catch { grants = [] }
+    return grants.map(grant => ({
       dir: grant.dir,
       opClass: grant.opClass,
       tool: grant.tool,
       at: grant.at,
       useCount: grant.useCount,
-    })),
+    }))
+  }
+  if (revoke) {
+    const single = typeof dir === 'string' && dir !== '' && (opClass === 'create' || opClass === 'edit')
+    let ok = false
+    try {
+      ok = single ? store.revokeOne(dir, opClass) === true : store.clear() === true
+    } catch { ok = false }
+    if (!ok) {
+      return {
+        available: true,
+        reason: single ? 'not-found' : 'revoke-failed',
+        grants: listGrants(),
+        revoked: false,
+      }
+    }
+    return { available: true, reason: null, grants: listGrants(), revoked: true }
+  }
+  return {
+    available: true,
+    reason: null,
+    revoked: false,
+    grants: listGrants(),
   }
 }
 
@@ -137,42 +157,7 @@ function describeRoute(config) {
   }
 }
 
-// Host/Client 统一形状：client.js 的 parseStatus 与本函数逻辑逐句一致，改动时两边一起改，
-// 互反接受/拒绝样例由 test/status.mjs 回归。
-function parseRouterStatus(value) {
-  if (!value || typeof value !== 'object' || value.plugin !== 'dsh-auto-review-router') {
-    throw new Error('Invalid auto-review-router status')
-  }
-  const registration = value.registration
-  if (!registration || typeof registration !== 'object'
-    || typeof registration.observed !== 'boolean' || typeof registration.attempted !== 'boolean'
-    || typeof registration.registered !== 'boolean' || typeof registration.conflict !== 'boolean'
-    || typeof registration.closeFailed !== 'boolean'
-    || (registration.conflictWarning !== null && typeof registration.conflictWarning !== 'string')
-    || (registration.error !== null && typeof registration.error !== 'string')) {
-    throw new Error('Invalid auto-review-router status.registration')
-  }
-  if (!value.route || typeof value.route.source !== 'string') throw new Error('Invalid auto-review-router status.route')
-  const budget = value.budget
-  if (!budget || typeof budget !== 'object'
-    || typeof budget.maxContextBytes !== 'number' || typeof budget.historyLimit !== 'number'
-    || typeof budget.timeoutMs !== 'number' || typeof budget.temperature !== 'number'
-    || typeof budget.logDecisions !== 'boolean') {
-    throw new Error('Invalid auto-review-router status.budget')
-  }
-  return value
-}
-
-function statusCodec(typeSymbol, parse) {
-  return {
-    mode: 'strict',
-    typeSymbol,
-    schema: { parse },
-    create: () => ({ parse }),
-  }
-}
-
-/** 与 lib/client.js 的 remote 描述符对齐。Client 不能 import 本文件，改动时两边一起改。 */
+/** 与 lib/client.js 的 remote 描述符对齐。Client 零构建不能 import；口径由 remote-codecs + codec-parity 锁定。 */
 export const routerStatusRemote = {
   package: 'dsh-auto-review-router',
   descriptors: [
@@ -206,31 +191,6 @@ export const routerStatusRemote = {
       result: statusCodec('dsh-auto-review-router#GrantsResult', parseGrantsResult),
     },
   ],
-}
-
-/** Grants 视图的入参/出参校验。与 history 同样 fail-closed：形状不对就抛。 */
-function parseGrantsRequest(value) {
-  if (value === undefined || value === null) return { revoke: false }
-  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid auto-review-router grants request')
-  if (value.revoke !== undefined && typeof value.revoke !== 'boolean') throw new Error('Invalid auto-review-router grants.revoke')
-  return { revoke: value.revoke === true }
-}
-
-function parseGrantsResult(value) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid auto-review-router grants result')
-  const { available, reason, grants, revoked } = value
-  if (typeof available !== 'boolean' || typeof revoked !== 'boolean') throw new Error('Invalid auto-review-router grants flags')
-  if (reason !== null && reason !== undefined && typeof reason !== 'string') throw new Error('Invalid auto-review-router grants.reason')
-  if (!Array.isArray(grants)) throw new Error('Invalid auto-review-router grants.grants')
-  for (const grant of grants) {
-    if (grant === null || typeof grant !== 'object' || Array.isArray(grant)) throw new Error('Invalid auto-review-router grant entry')
-    if (typeof grant.dir !== 'string' || grant.dir.length === 0 || grant.dir.length > 1024) throw new Error('Invalid grant.dir')
-    if (grant.opClass !== 'create' && grant.opClass !== 'edit') throw new Error('Invalid grant.opClass')
-    if (typeof grant.tool !== 'string' || grant.tool.length > 160) throw new Error('Invalid grant.tool')
-    if (!Number.isSafeInteger(grant.at) || grant.at < 0) throw new Error('Invalid grant.at')
-    if (!Number.isSafeInteger(grant.useCount) || grant.useCount < 0) throw new Error('Invalid grant.useCount')
-  }
-  return value
 }
 
 /** Read-only business DTO; no Agent lookup and no cold-session activation. */
@@ -363,6 +323,8 @@ export function apply(ctx, rawConfig, historyOptions) {
   let generation
   let closed = false
   let guard
+  /** 每次成功 registerAuto 后递增；旧 unload effect 在 fiber 卸载时看到过期 epoch 即跳过，避免 dispose 旧钩子误跑 shutdown 把 closed 锁死。 */
+  let unloadEpoch = 0
 
   /**
    * 停止当前准入代。final=false（热关闭，fiber 还活着）：收紧失败时保留现有 live
@@ -424,9 +386,15 @@ export function apply(ctx, rawConfig, historyOptions) {
       })
       generation = state
       snap.registered = true
-      // Cordis disposes effects in reverse order. Each generation's shutdown
-      // MUST be registered after registerAuto(), before Auto identity disappears.
-      ctx.effect?.(() => shutdown, 'auto-review-router 安全卸载')
+      // Cordis disposes effects in reverse order. Shutdown MUST be registered
+      // after registerAuto(), before Auto identity disappears. Bump epoch so any
+      // prior generation's unload hook becomes a no-op — do not dispose it (that
+      // would run shutdown now and permanently set closed, blocking re-enable).
+      const epoch = ++unloadEpoch
+      ctx.effect?.(() => async () => {
+        if (epoch !== unloadEpoch) return
+        await shutdown()
+      }, 'auto-review-router 安全卸载')
     } catch (error) {
       callDisposer(guard)
       guard = undefined

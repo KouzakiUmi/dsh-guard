@@ -249,6 +249,8 @@ ok('status codec Host/Client 互反一致：接受值双方同接受，拒绝值
   const grantsReqParse = routerStatusRemote.descriptors.find(d => d.method === 'grants').parameters[0].codec.schema.parse
   assert.equal(grantsReqParse(undefined).revoke, false, '缺省请求等价于只读')
   assert.equal(grantsReqParse({ revoke: true }).revoke, true)
+  assert.deepEqual(grantsReqParse({ revoke: true, dir: 'd:\\p', opClass: 'edit' }), { revoke: true, dir: 'd:\\p', opClass: 'edit' })
+  assert.throws(() => grantsReqParse({ revoke: true, dir: 'd:\\p' }), undefined, '单条撤销必须成对提供 dir+opClass')
   const validGrants = { available: true, reason: null, revoked: false,
     grants: [{ dir: 'd:\\p', opClass: 'edit', tool: 'edit', at: 1, useCount: 2 }] }
   assert.doesNotThrow(() => grantsParse(validGrants), '合法 grants 必须被接受')

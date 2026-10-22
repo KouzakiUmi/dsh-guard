@@ -37,6 +37,7 @@ import {
   planRollback,
   probeFile,
   readAllEntries,
+  readPluginPrefs,
   recordRollback,
   resolveStateDir,
   sha1Hex,
@@ -565,7 +566,11 @@ async function cmdUndoTo(options, positional) {
   })
   if (result.ok !== true) {
     if (result.reason === 'BOUNDARY_MISSING') {
-      console.error(`会话 ${sessionId} 第 ${turn} 轮没有可用的边界快照（阶段 B 需要 snapshot 条目）`)
+      if (step !== undefined) {
+        console.error(`会话 ${sessionId} 第 ${turn} 轮没有 step=${step} 的边界快照（不会静默回退到其他步；去掉 --step 才使用该轮最早步/轮级退化）`)
+      } else {
+        console.error(`会话 ${sessionId} 第 ${turn} 轮没有可用的边界快照（阶段 B 需要 snapshot 条目）`)
+      }
       return 4
     }
     if (result.reason === 'PRE_TREE_UNAVAILABLE') {
@@ -648,7 +653,11 @@ async function cmdGc(options) {
     console.error('错误：账本里没有可用的被审计根，请用 --root <dir> 显式指定')
     return 1
   }
-  let keepDays = 14
+  // 默认取插件落盘的 snapshotRetentionDays；显式 --keep-days 覆盖。
+  const prefs = readPluginPrefs(stateDir)
+  let keepDays = Number.isSafeInteger(prefs.snapshotRetentionDays) && prefs.snapshotRetentionDays >= 0
+    ? prefs.snapshotRetentionDays
+    : 14
   if (options['keep-days'] !== undefined) {
     const parsed = parseTurn(options['keep-days'])
     if (parsed === null || parsed < 0) {

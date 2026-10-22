@@ -1,6 +1,6 @@
 {
   "name": "dsh-auto-review-router",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "可指定模型的 Auto 审查：reviewer 路由来自插件配置，缺省回退当前会话。",
   "type": "module",
   "main": "./lib/index.js",
@@ -19,13 +19,15 @@
     "README.zh.md",
     "lib/config.js",
     "lib/grant-store.js",
-    "lib/approval-history.js"
+    "lib/approval-history.js",
+    "lib/remote-codecs.js"
   ],
   "scripts": {
-    "test": "node test/selftest.mjs && node test/plugin-smoke.mjs && node test/status.mjs && node test/navigation.mjs && node test/loader-settings.mjs && node test/pending-schema.mjs && node test/manual-config.mjs && node test/configured-model-picker.mjs && node test/settings.mjs && node test/history-ui.mjs && node test/approval-history.mjs && node test/grant-store.mjs && node test/manual-fallback.mjs && node test/audit-stall.mjs && node test/failed-unload.mjs && node test/lifecycle.mjs && node test/remote-shape.mjs"
+    "test": "node test/selftest.mjs && node test/plugin-smoke.mjs && node test/status.mjs && node test/codec-parity.mjs && node test/navigation.mjs && node test/loader-settings.mjs && node test/pending-schema.mjs && node test/manual-config.mjs && node test/configured-model-picker.mjs && node test/settings.mjs && node test/history-ui.mjs && node test/approval-history.mjs && node test/grant-store.mjs && node test/manual-fallback.mjs && node test/audit-stall.mjs && node test/failed-unload.mjs && node test/lifecycle.mjs && node test/remote-shape.mjs"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
   },
   "repository": {
     "type": "git",
@@ -49,8 +51,8 @@
   },
   "peerDependencies": {
     "@deepseek-ai/dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.2.1-0 <0.3.0-0",
-    "@deepseek-ai/schemastery": "~3.18.5-alpha.1",
-    "@deepseek-ai/dsh-sandbox-policy": "0.2.1-alpha.1"
+    "@deepseek-ai/schemastery": "~3.18.5 || ~3.18.5-alpha.1",
+    "@deepseek-ai/dsh-sandbox-policy": ">=0.2.1-alpha.1 <0.3.0-0"
   },
   "dsh": {
     "manifestVersion": 1,

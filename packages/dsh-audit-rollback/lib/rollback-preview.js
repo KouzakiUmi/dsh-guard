@@ -71,42 +71,16 @@ function checkedObject(stateDir, e) {
   return p.buffer
 }
 function inspect(stateDir, entries, g) {
-  const before = g.first?.e
-  const after = g.last?.e.phase === 'after' ? g.last.e : null
+  const firstBefore = g.first?.e
   const current = probeFile(g.path, UI_MAX_BYTES)
   let reason = ''
-  const latestStart = entries.findLastIndex((e) => e.kind === 'turn/start' && e.session === (before?.session || g.calls[0]?.session))
+  const latestStart = entries.findLastIndex((e) => e.kind === 'turn/start' && e.session === (firstBefore?.session || g.calls[0]?.session))
   if (latestStart >= 0 && !entries.slice(latestStart + 1).some((e) => e.kind === 'turn/end' && e.session === entries[latestStart].session && e.turn === entries[latestStart].turn)) reason = 'ACTIVE_SESSION_TURN'
-  let beforeBytes = null
-  let afterBytes = null
-  try { if (before) beforeBytes = checkedObject(stateDir, before) } catch (error) { reason = error.message }
-  try { if (after) afterBytes = checkedObject(stateDir, after) } catch (error) { reason ||= error.message }
-  if (!before) reason ||= 'NO_PREIMAGE'
-  if (!after) reason ||= 'PREIMAGE_ONLY_NO_POSTIMAGE'
   if (g.captures.some(({ e, index }) => !entries.slice(index + 1).some((end) => end.kind === 'turn/end' && end.session === e.session && end.turn === e.turn))) reason ||= 'TURN_NOT_ENDED'
-  if (before && !Array.isArray(before.guards)) reason ||= 'LEGACY_CAPTURE_NO_PATH_IDENTITY'
-  // 2026-10-05 修正（HIGH-5）：before 若因「祖先目录当时尚不存在」而 guards 为空
-  // （pathGuards 的 missing 分支，existed=false），这是正常的新建目录场景，
-  // 不是祖先被换。旧口径直接 same() 比对，[] 对不上完整链，
-  // 导致新建目录下的文件永远 canRestore=false —— 正是 MEDIUM-6 声称修复却没修到的点。
-  // 判据：before.existed === false 且 before.guards 为空 → 跳过基线比对。
-  const beforeBaselineEmpty = before?.existed === false && Array.isArray(before.guards) && before.guards.length === 0
-  if (before && after && !beforeBaselineEmpty && !same(before.guards, after.guards)) reason ||= 'BASELINE_ANCESTOR_CHANGED'
-  // 2026-10-05 修正（N9 / 第三轮 HIGH-1）：HIGH-5 跳过基线比对后暴露一个新错误——
-  // g.first 是**首个** before，g.last 是**末个** after，跨轮时二者不同轮。
-  // turn1 建文件、turn2 编辑它 → changeType 报 created、action 说「撤回创建」，
-  // restore 真把含最新内容的文件删掉（第三轮实测三轮编辑，文件被删）。
-  //
-  // 判据必须只看 `before.existed === false`，**不能**挂在 beforeBaselineEmpty 上：
-  // 那个条件要求 guards 为空，只覆盖「新建目录」；而在**已存在目录里新建文件**
-  // （最常见的情况）probeFile 返回的是完整非空 guards，判据根本不触发。
-  // guards 是否为空是 HIGH-5 用来区分「新建目录」与「祖先被换」的信号，
-  // 与「文件是否被创建过」是两件事，不该复用。
-  const createdEarlier = before?.existed === false && after !== null && after !== undefined
-    && after.turn !== before.turn
-  if (createdEarlier) reason ||= 'CREATED_IN_EARLIER_TURN'
   if (g.captures.some(({ e }) => e.phase === 'before' && !g.captures.some(({ e: post }) => post.phase === 'after' && post.turn === e.turn))) reason ||= 'INCOMPLETE_TURN_CAPTURE'
-  // Full-only applies to EVERY captured image, not just the displayed endpoints.
+  // Full-only applies to EVERY captured image. Restore targets the **last complete turn**
+  // pair (before→after), not the session-first before — so create-then-edit undoes the
+  // latest edit instead of offering a dangerous "withdraw creation" across later work.
   let historyComplete = true
   const pairs = new Map()
   try {
@@ -129,15 +103,44 @@ function inspect(stateDir, entries, g) {
     }
     if (g.calls.some((call) => !pairs.has(call.turn))) throw new Error('UNCAPTURED_TOOL_TARGET')
   } catch (error) { historyComplete = false; reason ||= error.message }
+
+  let before = null
+  let after = null
+  let beforeMeta = null
+  let afterMeta = null
+  for (const pair of pairs.values()) {
+    if (pair.before && pair.after) {
+      before = pair.before.e
+      after = pair.after.e
+      beforeMeta = pair.before
+      afterMeta = pair.after
+    }
+  }
+  if (!before) before = firstBefore
+  if (!after) after = g.last?.e.phase === 'after' ? g.last.e : null
+  if (!beforeMeta && before) beforeMeta = g.captures.find(({ e }) => e === before) ?? null
+  if (!afterMeta && after) afterMeta = g.captures.find(({ e }) => e === after) ?? null
+
+  let beforeBytes = null
+  let afterBytes = null
+  try { if (before) beforeBytes = checkedObject(stateDir, before) } catch (error) { reason ||= error.message }
+  try { if (after) afterBytes = checkedObject(stateDir, after) } catch (error) { reason ||= error.message }
+  if (!before) reason ||= 'NO_PREIMAGE'
+  if (!after) reason ||= 'PREIMAGE_ONLY_NO_POSTIMAGE'
+  if (before && !Array.isArray(before.guards)) reason ||= 'LEGACY_CAPTURE_NO_PATH_IDENTITY'
+  // HIGH-5：新建目录时 before.guards 为空是正常的，跳过基线比对。
+  const beforeBaselineEmpty = before?.existed === false && Array.isArray(before.guards) && before.guards.length === 0
+  if (before && after && !beforeBaselineEmpty && !same(before.guards, after.guards)) reason ||= 'BASELINE_ANCESTOR_CHANGED'
+  // 跨轮创建：首轮 before 为 absent，但恢复目标已是最近完整轮的 before（通常 existed），
+  // 不再用 CREATED_IN_EARLIER_TURN 整段拒绝；展示仍标为 modified，避免「撤回创建」误导。
+  const createdEarlier = firstBefore?.existed === false && after !== null && after !== undefined
+    && after.turn !== firstBefore.turn
   if (after && (!same(after.guards, current.guards) || (after.existed && (!current.identity || String(after.identity?.dev) !== current.identity.dev || String(after.identity?.ino) !== current.identity.ino)))) reason ||= 'PATH_IDENTITY_CHANGED'
   if (current.existed === null) reason ||= 'UNSAFE_OR_UNREADABLE_PATH'
   if (current.oversized) reason ||= 'CURRENT_OVERSIZED'
   if (after && (current.existed !== after.existed || (current.existed && (!current.buffer || sha1Hex(current.buffer) !== after.hash)))) reason ||= 'CURRENT_HASH_CONFLICT'
-  if (g.first && entries.some((e, index) => e.kind === 'capture' && typeof e.path === 'string' && canonicalPathKey(e.path) === g.key && index > g.first.index && (e.session !== before.session || index > g.last.index))) reason ||= 'NEWER_OR_OTHER_SESSION_CAPTURE'
+  if (beforeMeta && entries.some((e, index) => e.kind === 'capture' && typeof e.path === 'string' && canonicalPathKey(e.path) === g.key && index > beforeMeta.index && (e.session !== before.session || (afterMeta !== null && index > afterMeta.index)))) reason ||= 'NEWER_OR_OTHER_SESSION_CAPTURE'
   if (before && after && before.existed === after.existed && before.hash === after.hash) reason ||= 'NO_CAPTURED_CHANGE'
-  // 跨轮创建后又被编辑：实际是「修改」，不是「创建」。报 created 会让 UI 显示
-  // 「撤回创建」，掩盖了「这里有一份后续工作会被删掉」的真实含义。
-  // 判据与 CREATED_IN_EARLIER_TURN 同源（只看 before.existed，不看 guards）。
   const changeType = !before || !after ? 'unknown' : createdEarlier ? 'modified'
     : before.existed === false && after.existed ? 'created'
       : before.existed && after.existed === false ? 'deleted'
@@ -145,7 +148,8 @@ function inspect(stateDir, entries, g) {
   const tools = [...new Set([...g.calls.map((e) => e.tool), ...g.captures.map(({ e }) => e.tool)].filter((s) => typeof s === 'string'))]
   const row = { entryId: g.entryId, path: g.path, turns: [...new Set(g.captures.map(({ e }) => e.turn).concat(g.calls.map((e) => e.turn)))], tools,
     changeType, captureComplete: historyComplete, captureStatus: !before ? 'not-captured' : !after ? 'preimage-only' : !historyComplete ? 'incomplete-history' : 'before-and-after',
-    preImage: image(before), postImage: image(after), current: publicVersion(current), canRestore: !reason, reason }
+    preImage: image(before), postImage: image(after), current: publicVersion(current), canRestore: !reason, reason,
+    restoreTurn: before && Number.isSafeInteger(before.turn) ? before.turn : null }
   if (row.preImage) row.preImage.available = beforeBytes !== null
   if (row.postImage) row.postImage.available = afterBytes !== null
   return { row, before, after, beforeBytes, afterBytes, current }
@@ -212,7 +216,7 @@ export function createRollbackApi(stateDir, { now = Date.now, io = {}, assertSes
       const all = groups(entries, sessionId, turn, writers()).filter((g) => g.captures.length > 0)
       const rows = all.slice(cursor, cursor + limit).map((g) => inspect(stateDir, entries, g).row)
       return { sessionId, rows, total: all.length, nextCursor: cursor + limit < all.length ? cursor + limit : null,
-        coverage: '只列有前后像快照的文件；shell、其他插件、人工改动未覆盖，仅被读取的文件不计入。捕获不代表工具已执行或成功。diff 是首个前像与当前文件对比，不是完整会话 netdiff。' }
+        coverage: '只列有前后像快照的文件；shell、其他插件、人工改动未覆盖，仅被读取的文件不计入。捕获不代表工具已执行或成功。GUI 恢复目标是最近完整轮次的前像；diff 是该前像与当前文件对比，不是完整会话 netdiff。' }
     },
     async preview(request) {
       parseRollbackRequest('preview', request)
@@ -231,12 +235,13 @@ export function createRollbackApi(stateDir, { now = Date.now, io = {}, assertSes
           beforeHash: view.before.hash, afterHash: view.after.hash, expiresAt: now() + TTL })
       }
       return { sessionId, entryId, ...view.row, nonce, expectedCurrentHash, expiresAt: nonce ? now() + TTL : null,
-        diff, diffBasis: '首个捕获前像 → 当前文件（不保证是完整会话净改动）',
-        // N9：只在「首个 before 声称原本不存在」且**同轮**有 after 时才是「撤回创建」。
-        // 跨轮（创建之后又编辑过）说「撤回创建」会诱导用户丢掉后续工作。
+        diff, diffBasis: '最近完整轮次的捕获前像 → 当前文件（不保证是完整会话净改动）',
+        // 仅单轮「原本不存在 → 现存在」才称撤回创建；跨轮编辑走最近轮前像恢复。
         action: view.before?.existed === false && view.row.changeType === 'created'
           ? '撤回创建（备份后移除文件）'
-          : '恢复首个捕获前像（保留当前文件备份）' }
+          : (view.row.restoreTurn != null
+            ? `恢复第 ${view.row.restoreTurn} 轮前像（保留当前文件备份）`
+            : '恢复最近完整轮次前像（保留当前文件备份）') }
     },
     async restore(request) {
       parseRollbackRequest('restore', request)

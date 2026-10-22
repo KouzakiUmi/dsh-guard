@@ -26,8 +26,8 @@ window.__ModuleLoader__.load({
       field_includeProjectInstructions: '加入项目指令', field_temperature: '温度', field_timeoutMs: '超时（毫秒）', field_logDecisions: '记录审查决定',
       required: '必填', range: '超出范围或不是合法整数', pair: 'provider 与 model 必须同时填写或同时留空', effortRoute: 'effort 需要完整审查路由', noFallbackRoute: '关闭回退时必须填写审查路由',
       missingRevision: '缺少修订号，请重新读取', remoteFailed: '设置调用失败', readOnly: '设置不可写', noForm: '找不到唯一活动配置条目',
-      field_manualFallback: '高危拒绝转官方人工审批', field_manualApprovalTimeoutMs: '人工审批超时（毫秒）',
-      manualNote: '高危审查拒绝可转交官方人工审批；默认 60 秒，超时由 Host 取消并拒绝。Never 策略不变，本页不提供人工放行按钮。',
+      field_manualFallback: '审查拒绝转官方人工审批', field_manualApprovalTimeoutMs: '人工审批超时（毫秒）',
+      manualNote: '模型明确拒绝时可转交官方人工审批（含中风险与高危）；默认 60 秒，超时由 Host 取消并拒绝。Never 策略不变，本页不提供人工放行按钮。中风险经人工放行后可记入下方目录授权。',
       auditNote: '关闭 logDecisions 仅停止旧日志输出，不关闭持久审批历史。',
       historyTitle: '审批历史', historyScope: '当前会话持久审批历史；结果提示在对应轮次的消息流卡片展示，不是聊天或轨迹工具卡片徽章。',
       historyExecutionNote: '审查允许 ≠ 工具已执行；未收到执行报告时结果未知。', historyLoading: '正在读取审批历史…', historyFailed: '审批历史读取失败（保留已读记录）',
@@ -74,9 +74,11 @@ window.__ModuleLoader__.load({
       grantsCreate: '新建文件',
       grantsEdit: '文件编辑',
       grantsRevoke: '撤销所有已授权目录',
+      grantsRevokeOne: '撤销',
       grantsRevokeConfirm: '确认撤销',
       grantsRevokeCancel: '保留授权',
       grantsRevokeWarning: '撤销后，这些目录下的操作会重新逐次询问。已放行的调用不受影响。',
+      grantsRevokeFailed: '撤销失败，已授权目录未清空。请刷新后重试。',
     }
     const en = {
       nav: 'Auto review router',
@@ -92,8 +94,8 @@ window.__ModuleLoader__.load({
       field_includeProjectInstructions: 'Include project instructions', field_temperature: 'Temperature', field_timeoutMs: 'Timeout (ms)', field_logDecisions: 'Log review decisions',
       required: 'Required', range: 'Out of range or invalid integer', pair: 'Provider and model must both be filled or empty', effortRoute: 'Effort requires a complete reviewer route', noFallbackRoute: 'A reviewer route is required when fallback is off',
       missingRevision: 'Missing revision; reload configuration', remoteFailed: 'Settings request failed', readOnly: 'Settings are read-only', noForm: 'No unique active configuration entry',
-      field_manualFallback: 'Escalate high-risk denial to official approval', field_manualApprovalTimeoutMs: 'Manual approval timeout (ms)',
-      manualNote: 'A high-risk denial can use official manual approval; default 60 seconds. Host cancels and rejects on timeout. Never policy is unchanged; this page has no allow button.',
+      field_manualFallback: 'Escalate review denial to official approval', field_manualApprovalTimeoutMs: 'Manual approval timeout (ms)',
+      manualNote: 'An explicit model denial can use official manual approval (medium and high risk); default 60 seconds. Host cancels and rejects on timeout. Never policy is unchanged; this page has no allow button. Medium-risk approvals may be remembered in granted directories below.',
       auditNote: 'Disabling logDecisions only stops legacy log output, not durable approval history.',
       historyTitle: 'Approval history', historyScope: 'Durable history for this session. Result reminders appear as message-flow cards on their turn, not as chat or trajectory tool-card badges.',
       historyExecutionNote: 'Review allow ≠ tool execution; execution is unknown without a reported result.', historyLoading: 'Reading approval history…', historyFailed: 'Approval history read failed (retaining loaded records)',
@@ -140,9 +142,11 @@ window.__ModuleLoader__.load({
       grantsCreate: 'file creation',
       grantsEdit: 'file edit',
       grantsRevoke: 'Revoke all granted directories',
+      grantsRevokeOne: 'Revoke',
       grantsRevokeConfirm: 'Confirm revoke',
       grantsRevokeCancel: 'Keep grants',
       grantsRevokeWarning: 'After revoking, operations in those directories will ask again every time. Already-approved calls are unaffected.',
+      grantsRevokeFailed: 'Revoke failed; granted directories were not cleared. Refresh and try again.',
     }
 
     // 与 Host lib/index.js 的 parseRouterStatus 逻辑逐句一致；互反样例见 test/status.mjs。
@@ -226,7 +230,17 @@ window.__ModuleLoader__.load({
       if (value === undefined || value === null) return { revoke: false }
       if (typeof value !== 'object' || Array.isArray(value)) throw new Error('INVALID_GRANTS_REQUEST')
       if (value.revoke !== undefined && typeof value.revoke !== 'boolean') throw new Error('INVALID_GRANTS_REQUEST')
-      return { revoke: value.revoke === true }
+      const out = { revoke: value.revoke === true }
+      const hasDir = value.dir !== undefined
+      const hasOp = value.opClass !== undefined
+      if (hasDir !== hasOp) throw new Error('INVALID_GRANTS_REQUEST')
+      if (hasDir) {
+        if (typeof value.dir !== 'string' || value.dir === '' || value.dir.length > 1024) throw new Error('INVALID_GRANTS_REQUEST')
+        if (value.opClass !== 'create' && value.opClass !== 'edit') throw new Error('INVALID_GRANTS_REQUEST')
+        out.dir = value.dir
+        out.opClass = value.opClass
+      }
+      return out
     }
     function parseGrantsResult(value) {
       if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('INVALID_GRANTS_RESULT')
@@ -388,21 +402,59 @@ window.__ModuleLoader__.load({
       react.useEffect(() => { loadGrants(); return () => { lifetime.current.grants++ } }, [loadGrants])
       const [confirmRevoke, setConfirmRevoke] = react.useState(false)
       const [revokeError, setRevokeError] = react.useState('')
+      const applyRevokeResult = (value, generation) => {
+        if (!current('grants', generation)) return
+        if (!value || value.revoked !== true) {
+          setRevokeError(value?.reason === 'revoke-failed' || value?.reason === 'not-found' || !value?.available
+            ? t('grantsRevokeFailed')
+            : (value?.reason || t('grantsRevokeFailed')))
+          setGrantState({
+            value: value && typeof value === 'object'
+              ? {
+                available: value.available === true,
+                grants: Array.isArray(value.grants) ? value.grants : [],
+                reason: value.reason ?? null,
+                revoked: false,
+              }
+              : null,
+            status: value?.available === true ? 'ready' : 'error',
+            error: value?.available === true ? '' : t('grantsRevokeFailed'),
+          })
+          return
+        }
+        setConfirmRevoke(false)
+        setGrantState({
+          value: {
+            available: true,
+            grants: Array.isArray(value.grants) ? value.grants : [],
+            revoked: true,
+            reason: null,
+          },
+          status: 'ready',
+          error: '',
+        })
+        setStatus(null); load()
+      }
       const revoke = react.useCallback(async () => {
         if (!lifetime.current.active || typeof grants !== 'function') return
         setRevokeError('')
         const generation = ++lifetime.current.grants
         try {
-          await grants(true)
-          if (!current('grants', generation)) return
-          setConfirmRevoke(false)
-          setGrantState({ value: { available: true, grants: [] }, status: 'ready', error: '' })
-          // 撤销是安全状态变化：设置页读数（若有）一并刷新
-          setStatus(null); load()
+          applyRevokeResult(await grants({ revoke: true }), generation)
         } catch (error) {
           if (current('grants', generation)) setRevokeError(error?.message || String(error))
         }
-      }, [grants, load])
+      }, [grants, load, t])
+      const revokeOne = react.useCallback(async (grant) => {
+        if (!lifetime.current.active || typeof grants !== 'function' || !grant) return
+        setRevokeError('')
+        const generation = ++lifetime.current.grants
+        try {
+          applyRevokeResult(await grants({ revoke: true, dir: grant.dir, opClass: grant.opClass }), generation)
+        } catch (error) {
+          if (current('grants', generation)) setRevokeError(error?.message || String(error))
+        }
+      }, [grants, load, t])
 
       const [catalog, setCatalog] = react.useState({ value: null, status: 'idle', error: '' })
       const reloadCatalog = react.useCallback(async () => {
@@ -579,8 +631,16 @@ window.__ModuleLoader__.load({
             ? h('ul', { style: { margin: '0 0 8px', paddingLeft: '1.2em' } },
               (grantState.value.grants ?? []).length === 0
                 ? h('li', { style: { opacity: 0.8 } }, t('grantsEmpty'))
-                : grantState.value.grants.map((grant, index) => h('li', { key: `${index}` },
-                  `${safeText(grant.dir, 400)} · ${grant.opClass === 'create' ? t('grantsCreate') : t('grantsEdit')} · ${grant.useCount}`)))
+                : grantState.value.grants.map((grant, index) => h('li', {
+                  key: `${grant.dir}|${grant.opClass}|${index}`,
+                  style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
+                },
+                  h('span', null, `${safeText(grant.dir, 400)} · ${grant.opClass === 'create' ? t('grantsCreate') : t('grantsEdit')} · ${grant.useCount}`),
+                  h('button', {
+                    type: 'button',
+                    style: btnStyle,
+                    onClick: () => revokeOne(grant),
+                  }, t('grantsRevokeOne')))))
             : null,
           confirmRevoke
             ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
@@ -933,7 +993,10 @@ window.__ModuleLoader__.load({
       // signal 只是上面 readHistory(query, signal) 的形参，在这里并不存在。
       // 2026-10-05 现场修复：此处曾误用 signal，导致设置页一加载就
       // `ReferenceError: signal is not defined`。
-      const grants = async (revoke) => {
+      const grants = async (request = false) => {
+        const payload = typeof request === 'boolean'
+          ? { revoke: request === true }
+          : parseGrantsRequest(request)
         const deadline = Date.now() + 20000
         await mounted
         for (;;) {
@@ -941,7 +1004,7 @@ window.__ModuleLoader__.load({
           const service = ctx.get('remote.autoReviewRouter')
           if (service !== undefined) {
             if (typeof service.grants !== 'function') throw new Error('Host grants is unavailable')
-            const value = unwrap(parseGrantsEnvelope(await service.grants({ revoke })), t)
+            const value = unwrap(parseGrantsEnvelope(await service.grants(payload)), t)
             if (disposed) throw new Error('Client disposed')
             return value
           }

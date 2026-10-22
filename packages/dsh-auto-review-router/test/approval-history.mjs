@@ -121,16 +121,22 @@ try {
     assert.equal(page.value.health.writeFailures, 1); assert.ok(!broken.warnings.join('').includes('disk secret'))
   }
   {
-    const limited = store('bounded', { maxFileBytes: 1200, cacheLimit: 1 })
+    const limited = store('bounded', { maxFileBytes: 1200, cacheLimit: 1, maxRotatedSegments: 2 })
     const entry = limited.result.begin(execution(a, 'bounded-call'))
     let queued = 0
     for (let i = 0; i < 10; i++) if (limited.result.record(entry, 'reviewer', 'allow')) queued++
     assert.ok(queued > 0)
     await limited.result.drain()
-    assert.ok((await fs.stat(pathFor(limited.profile, a.id))).size <= 1200)
+    const active = pathFor(limited.profile, a.id)
+    assert.ok((await fs.stat(active)).size <= 1200, '活动段不得超过上限')
     const page = await limited.result.history({ sessionId: a.id })
-    assert.equal(page.value.health.lastErrorCode, 'AUDIT_FILE_LIMIT'); assert.ok(page.value.health.droppedRecords > 0)
-    assert.ok(page.value.records.length < queued, '超限记录必须被丢弃而不是截断写入')
+    assert.equal(page.value.health.lastErrorCode, 'AUDIT_LEDGER_ROTATED')
+    assert.equal(page.value.health.gap, true)
+    assert.ok(page.value.records.length > 0, '轮转后活动段仍可写入并可查询')
+    const histDir = join(limited.profile, 'dsh-auto-review-router', 'approval-history')
+    const archives = (await fs.readdir(histDir)).filter((name) => name.includes('.rotated-'))
+    assert.ok(archives.length >= 1, '超限后应留下归档段')
+    assert.ok(archives.length <= 2, '归档段数受 maxRotatedSegments 约束')
   }
   {
     const limitedQueue = store('queue-limit', { queueLimit: 1 }), entry = limitedQueue.result.begin(execution(a, 'queue-call'))

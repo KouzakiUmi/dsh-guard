@@ -1,4 +1,4 @@
-# 设计契约 · dsh-audit-rollback（阶段 A 已实现 · 阶段 B 待实现）
+# 设计契约 · dsh-audit-rollback（阶段 A 已实现 · 阶段 B：B1–B3/B2b/B5 已实现 · B4 GUI 时间线待实现）
 
 > 本文件是实现的**唯一真源**。凡是本文件写定的字段名、路径布局、语义与退出码，实现必须逐字遵守；
 > 未写定的细节可自行决定，但必须在 README 中记录。
@@ -348,7 +348,7 @@ packages/dsh-audit-rollback/
 | `snapshotScanMs` | 正整数 | `5000` | 盘点时间窗口（逐项检查，到顶即 `partial`） |
 | `snapshotTimeoutMs` | 正整数 | `10000` | 单次 git 调用超时 |
 | `snapshotAutoExcludeOversized` | boolean | `false` | 超预算时是否只排除 `oversized` 顶层项后重试一次 |
-| `rollbackOnAbort` | `off` \| `prompt` \| `auto` | `prompt` | 中断联动档位（**B2b 只落配置与展示；联动实现属 B5**） |
+| `rollbackOnAbort` | `off` \| `prompt` \| `auto` | `prompt` | 中断联动（**B5**：`prompt` 写 note/日志提示离线 CLI；`auto` 因 session epoch 降级为 `prompt`，不在会话内改文件） |
 | `snapshotRetentionDays` | 非负整数 | `14` | `gc --keep-days` 的默认保留期（0＝不保留历史边界） |
 
 约束与形状：
@@ -777,13 +777,13 @@ trash 三规则（含 ACL 拒写目录下的失败分支）；旧账本无 `root
 - 默认 `gitSnapshot: false` 时**不注册任何新行为**（假 ctx 断言：不写 `snapshot`/`attribution`、不创建影子库）；
 - start 快照降级时**不写归属**（否则 end 侧会把整棵树当成"新增"，产出垃圾归属集合）；
 - 所有影子库操作排队执行，顺序断言 `start0 → end0 → start1 → end1`；
-- `rollbackOnAbort` 只落配置与展示，**联动实现属 B5**（README 已注明）。
+- `rollbackOnAbort` **B5 已接线**（`session/disposed` 收尾路径）；`recovered-prompts/` 在 `turn/start` 与 `undo-to --apply` 落盘。
 
 **验收**：`node tools/verify.mjs --pkg dsh-audit-rollback` → **51/51**；`check-manifest` 通过；
 `npm pack` + `prepare-release` → 13 个文件；六个测试全绿（13 / 12 / 16 / 14 / **5** 条用例 + status 全通过）；
 patch 与代码默认值逐字段比对通过。
 
-**未做（后续步骤）**：GUI 时间线预览与复制提示（B4）；`rollbackOnAbort` 的三档联动（B5）；
+**未做（后续步骤）**：GUI 时间线预览与一键复制提示（B4）；
 真实浏览器加载验证（本任务验收口径为 VM / Loader 测试）。
 
 ### 10.21 第三次独立复核（B2b 接线）与其发现（2026-10-11）

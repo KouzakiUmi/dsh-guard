@@ -443,6 +443,14 @@ export function createGrantStore(options = {}) {
     list() { return [...grants.values()].map(grant => ({ ...grant })) },
     /** 清空本次运行的全部授权（设置页「撤销」）。内存操作，不会失败。 */
     clear() { grants.clear(); return true },
+    /**
+     * 撤销单条「目录 + 操作类别」。dir 必须与 list() 返回的规范化目录一致。
+     * @returns {boolean} 是否删到了条目
+     */
+    revokeOne(dir, opClass) {
+      if (typeof dir !== 'string' || dir === '' || !GRANTABLE_OPS.has(opClass)) return false
+      return grants.delete(`${dir} ${opClass}`) === true
+    },
   }
 }
 

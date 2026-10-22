@@ -18,7 +18,13 @@ const profileDir = join(temp, 'profile')
 const bundleDir = join(profileDir, 'node_modules', 'router-fixture-bundle')
 await mkdir(bundleDir, { recursive: true })
 const routerPath = pathToFileURL(resolve(dirname(fileURLToPath(import.meta.url)), '../lib/index.js')).href
-await writeFile(join(bundleDir, 'package.json'), JSON.stringify({ name: 'router-fixture-bundle', version: '0.0.0', peerDependencies: { '@deepseek-ai/dsh': '0.2.1-alpha.1' }, dsh: { manifestVersion: 1, bundle: { patch: './cordis.patch.yml' } } }))
+await writeFile(join(bundleDir, 'package.json'), JSON.stringify({
+  name: 'router-fixture-bundle',
+  version: '0.0.0',
+  engines: { dsh: '>=0.2.0-rc.1 <0.3.0-0' },
+  peerDependencies: { '@deepseek-ai/dsh': '>=0.2.0-rc.1 <0.3.0-0 || >=0.2.1-0 <0.3.0-0' },
+  dsh: { manifestVersion: 1, bundle: { patch: './cordis.patch.yml' } },
+}))
 await writeFile(join(bundleDir, 'cordis.patch.yml'), JSON.stringify([{ insert: [{ id: 'auto-review-router', name: routerPath, config: {} }] }]))
 await writeFile(join(profileDir, 'package.json'), JSON.stringify({ name: 'router-test-profile', dsh: { profile: { bundles: ['router-fixture-bundle'] } } }))
 await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')

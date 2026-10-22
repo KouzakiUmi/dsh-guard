@@ -81,9 +81,18 @@ for (const name of names) {
 	else ok(name, `dsh.bundle.patch -> ${patch}`);
 
 	// 3. @deepseek-ai/* 只在 peerDependencies。范围必须显式带 0.2.1 预发布比较符，
-	//    否则 node-semver 匹配不到 0.2.1-alpha.1（设计契约 §4.1）。
+	//    否则 node-semver 匹配不到 0.2.1-*（设计契约 §4.1）。
+	//    0.2.1-rc.1 起宿主优先读 engines.dsh；存在时 peer 不再作为准入依据，
+	//    但仍需保留双段 peer 以兼容 0.2.0-rc.* 与 npm 默认语义。
+	const ENGINES_DSH = ">=0.2.0-rc.1 <0.3.0-0";
 	const PEER_RANGE = ">=0.2.0-rc.1 <0.3.0-0 || >=0.2.1-0 <0.3.0-0";
+	const enginesDsh = pkg.engines?.dsh;
 	const peerRange = pkg.peerDependencies?.["@deepseek-ai/dsh"];
+	if (enginesDsh !== ENGINES_DSH) {
+		fail(name, `engines.dsh 应为 "${ENGINES_DSH}"，实际 ${enginesDsh}`);
+	} else {
+		ok(name, `engines.dsh = "${enginesDsh}"`);
+	}
 	if (Object.keys(pkg.dependencies || {}).some((key) => key.startsWith("@deepseek-ai/"))) {
 		fail(name, "@deepseek-ai/* 出现在 dependencies —— 应只在 peerDependencies");
 	} else if (peerRange !== PEER_RANGE) {

@@ -14,6 +14,8 @@ const OPTIONAL_TEXT = { parentDispatchId: 80, parentCallId: 200, subCallId: 200,
   approvalRequestId: 80, cause: 80, errorName: 80, errorCode: 80, route: 160, reasonSummary: 240 }
 const OPTIONAL_NUMBERS = ['callEventSeq', 'durationMs', 'deadlineAt', 'sourceSeq']
 const MAX_FILE_BYTES = 16 * 1024 * 1024
+/** 每个会话最多保留的已轮转归档段数（超出删最旧）；当前活动段仍是唯一查询视图。 */
+const MAX_ROTATED_SEGMENTS = 3
 const writersByDir = new Map()
 const CODE_TOKEN = /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
@@ -114,7 +116,7 @@ const failure = code => ({ ok: false, error: { code, message: {
  * - drain()/close()/history() are all time-bounded; a permanently pending queue can never
  *   block a shutdown or a query.
  */
-export function createApprovalHistory(ctx, { fs = fileSystem, queueLimit = 512, maxFileBytes = MAX_FILE_BYTES, cacheLimit = 32,
+export function createApprovalHistory(ctx, { fs = fileSystem, queueLimit = 512, maxFileBytes = MAX_FILE_BYTES, cacheLimit = 32, maxRotatedSegments = MAX_ROTATED_SEGMENTS,
   stallTimeoutMs = 5000, drainTimeoutMs = 15000, queryTimeoutMs = 15000 } = {}) {
   let profile
   try { profile = ctx.get?.('profileContext') ?? ctx.profileContext } catch {}
@@ -157,13 +159,28 @@ export function createApprovalHistory(ctx, { fs = fileSystem, queueLimit = 512, 
       () => { clearTimeout(timer); resolve(true) })
   })
   const pathFor = sessionId => join(dir, `${createHash('sha256').update(sessionId).digest('hex')}.jsonl`)
+  /** 删除超出上限的最旧 `.rotated-*` 归档（不影响活动段）。 */
+  async function pruneRotatedSegments(activePath) {
+    const limit = Number.isInteger(maxRotatedSegments) && maxRotatedSegments >= 0 ? maxRotatedSegments : MAX_ROTATED_SEGMENTS
+    const baseName = activePath.slice(dir.length).replace(/^[/\\]/, '')
+    let names
+    try { names = await fs.readdir(dir) } catch { return }
+    const archives = names
+      .filter((name) => name.startsWith(`${baseName}.rotated-`))
+      .map((name) => join(dir, name))
+      .sort()
+    while (archives.length > limit) {
+      const oldest = archives.shift()
+      try { await fs.unlink(oldest) } catch { /* 并发删 */ }
+    }
+  }
   // alive() guards gap accounting from late completions that outlived their caller.
   async function load(sessionId, alive = () => true) {
     let bytes, stat
     try {
       const path = pathFor(sessionId)
       stat = await fs.stat(path)
-      if (stat.size > maxFileBytes) throw Object.assign(new Error('ledger limit'), { code: 'AUDIT_FILE_LIMIT' })
+      // 超限活动段仍可读；下一次写入会轮转。不得因体积把整段判成不可读损坏。
       bytes = await fs.readFile(path, 'utf8')
     } catch (error) {
       if (error.code === 'ENOENT') return { records: [], nextSeq: 0, writable: true, size: 0, mtimeMs: null, ino: null }
@@ -221,12 +238,27 @@ export function createApprovalHistory(ctx, { fs = fileSystem, queueLimit = 512, 
         if (stale()) return false
         if (file.blocked) throw Object.assign(new Error('ledger path blocked by a non-directory'), { code: 'AUDIT_LEDGER_NOTDIR' })
         if (!file.writable) throw Object.assign(new Error('corrupt ledger'), { code: 'AUDIT_CORRUPT_RECORD' })
-        const row = parseHistoryRecord({ ...record, ledgerSeq: file.nextSeq })
-        const line = `${JSON.stringify(row)}\n`, bytes = Buffer.byteLength(line)
+        let bytes = Buffer.byteLength(`${JSON.stringify({ ...record, ledgerSeq: file.nextSeq })}\n`)
         if (file.size + bytes > maxFileBytes) {
-          health.droppedRecords++
-          throw Object.assign(new Error('ledger limit'), { code: 'AUDIT_FILE_LIMIT' })
+          // 轮转：归档当前段并开新活动段。查询只看活动段；归档供人工取证。
+          // 不得在超限时静默丢弃本条（旧口径 AUDIT_FILE_LIMIT + droppedRecords）。
+          await fs.mkdir(dir, { recursive: true })
+          if (stale()) return false
+          if (file.size > 0) {
+            const archive = `${path}.rotated-${Date.now()}`
+            try { await fs.rename(path, archive) }
+            catch (error) {
+              if (error.code !== 'ENOENT') throw error
+            }
+            await pruneRotatedSegments(path)
+          }
+          files.delete(record.sessionId)
+          file = { nextSeq: 0, writable: true, size: 0, mtimeMs: null, ino: null }
+          gap('AUDIT_LEDGER_ROTATED')
         }
+        const row = parseHistoryRecord({ ...record, ledgerSeq: file.nextSeq })
+        const line = `${JSON.stringify(row)}\n`
+        bytes = Buffer.byteLength(line)
         await fs.mkdir(dir, { recursive: true })
         if (stale()) return false
         const handle = await fs.open(path, 'a', 0o600)
@@ -344,12 +376,13 @@ export function createApprovalHistory(ctx, { fs = fileSystem, queueLimit = 512, 
       }
     } catch { gap('AUDIT_OBSERVER_FAILED', 'droppedRecords') }
   }
-  function invokeManual(entry, operation) {
+  async function invokeManual(entry, operation) {
     const session = entry?.exec.agent?.session
-    if (!session) return operation()
+    if (!session) return await operation()
     entry.routerManual = true
     manualLatches.set(session, entry)
-    try { return operation() } finally { manualLatches.delete(session) }
+    // await 到 Promise 结算后再摘 latch，避免 approval.request 若变为异步发出 asked 时丢关联。
+    try { return await operation() } finally { manualLatches.delete(session) }
   }
   // Synchronous capture: the manual-approval outcome is latched and queued without
   // awaiting persistence, so a stalled ledger can never delay the admission decision.

@@ -1,6 +1,6 @@
 # dsh-audit-rollback
 
-为 DeepSeek Harness 文件工具提供持久审计和文件恢复。包版本 `0.4.0`，验证基线 DSH `0.2.1-alpha.1`。安装方式见 [仓库 README](../../README.md#安装)。
+为 DeepSeek Harness 文件工具提供持久审计和文件恢复。包版本 `0.4.1`，验证基线 DSH `0.2.1-rc.2`。安装方式见 [仓库 README](../../README.md#安装)。
 
 ## 功能
 
@@ -27,7 +27,7 @@ GUI 恢复要求：
 3. 快照、当前内容与路径身份校验通过。
 4. 没有后续或其他会话捕获使该恢复失效。
 
-恢复已有文件前备份当前内容；撤回创建时备份后移除文件。每次恢复尝试消费一次票据。差异是首个捕获前像与当前文件的对比，不保证等于完整会话净改动。旧账本仅有前像时只能查看。跨轮创建后又编辑的文件，GUI 拒绝会话级撤回创建，以保护后续工作。
+恢复已有文件前备份当前内容；撤回创建时备份后移除文件。每次恢复尝试消费一次票据。差异是最近完整轮次的捕获前像与当前文件的对比，不保证等于完整会话净改动。旧账本仅有前像时只能查看。跨轮创建后又编辑的文件，GUI 恢复最近完整轮前像（不整段撤回创建），以保护后续轮次成果。
 
 ## CLI
 
@@ -76,8 +76,8 @@ CLI 是离线入口，不查询 Host 当前运行状态；执行前应停止相�
 | `snapshotScanMs` | `5000` | 盘点时间窗口；到顶即判 `partial` 并拒绝快照 |
 | `snapshotTimeoutMs` | `10000` | 单次 git 调用超时 |
 | `snapshotAutoExcludeOversized` | `false` | 超预算时只排除 `oversized` 顶层项后重试一次（默认拒绝，不自动缩小覆盖面） |
-| `rollbackOnAbort` | `prompt` | 中断联动档位 `off` / `prompt` / `auto`；**目前只落配置与展示，联动尚未实现** |
-| `snapshotRetentionDays` | `14` | 影子快照保留天数（`0`＝不保留历史边界）；**当前只落配置与展示**：CLI `gc --keep-days` 仍用内置默认 14 天，尚未读取本字段 |
+| `rollbackOnAbort` | `prompt` | 中断联动：`off` 只记 abort；`prompt`（默认）写 note + 日志提示**离线 CLI**；`auto` 因会破坏 session epoch，运行时降级为 `prompt`（配置仍可写，不自动改文件） |
+| `snapshotRetentionDays` | `14` | 影子快照保留天数（`0`＝不保留历史边界）；插件加载/热更新时写入 `<stateDir>/plugin-prefs.json`，CLI `gc` 默认读取该值（显式 `--keep-days` 覆盖；无 prefs 时仍默认 14） |
 
 `stateDir` 是普通配置，设置页只读，不支持热迁移。解析顺序：配置值（支持 `~` 展开）、`$DSH_HOME/audit-rollback`、`~/.dsh/audit-rollback`。迁移前停止轮次、备份数据，再通过宿主配置流程重新加载。
 
@@ -92,6 +92,7 @@ CLI 是离线入口，不查询 Host 当前运行状态；执行前应停止相�
 ```text
 <stateDir>/
   state.json
+  plugin-prefs.json          # CLI 可读偏好（如 snapshotRetentionDays）
   ledger/YYYY-MM-DD.jsonl
   objects/<sha1前两位>/<sha1>
   trash/
@@ -105,7 +106,7 @@ CLI 是离线入口，不查询 Host 当前运行状态；执行前应停止相�
 
 对齐 OpenCode 的 snapshots / `/undo` / `/redo`：**回到某条消息所在的步（轮）边界，并把该边界之后的文件改动一起回滚**，且不再依赖"哪个工具碰过哪个文件"。它**不要求被审计目录自己是 git 仓库**——对象与索引都在影子库里。
 
-写本节时的状态是**库层已具备、插件尚未接线**，两件事必须分开看：
+阶段 B 库层、CLI 与插件自动快照均已接线；GUI 时间线仍待做：
 
 | 部分 | 状态 |
 | --- | --- |
@@ -113,7 +114,10 @@ CLI 是离线入口，不查询 Host 当前运行状态；执行前应停止相�
 | `lib/boundary.js` 边界、归属集合与回滚计划（纯 node 库层） | **已实现**，`test/boundary.mjs` 12 条用例全通过 |
 | `lib/boundary-exec.js` 与 CLI `snapshot` / `diff` / `undo-to` / `redo` / `gc` | **已接入 CLI 并实机端到端验收**（2026-10-11）：dry-run 不动文件；`--apply` 后修改被恢复、新建进 `trash/`、删除被恢复；`redo` 退回 `undo` 之前；未归属路径字节不变。经独立复核查出 4 处缺陷并已修复（见「限制与降级」后的加固说明） |
 | 插件自动快照（订阅 `step/start`、`step/end`，由 `gitSnapshot` 驱动） | **已接线（B2b）**：`gitSnapshot: true` 时按 `snapshotMode`（`per-step` / `per-turn`）在步/轮边界写边界快照与归属；所有影子库操作走串行队列；**默认 `false` 时零行为差异**（`test/snapshot-wiring.mjs` 用假 ctx 断言"不写快照条目、不建影子库"） |
-| GUI「变更与回滚」预览、停止联动 | 未实现（设置页已可编辑阶段 B 字段，并显示影子库对象数/边界数只读概览；`rollbackOnAbort` 目前只落配置与展示，联动属后续步骤） |
+| 停止联动 `rollbackOnAbort` | **已接线（B5）**：会话中断写 `abort` 条；`prompt` 提示离线 CLI；`auto` 降级为 `prompt`（不在会话内自动改文件） |
+| 保留策略自动 gc | **已接线**：`gitSnapshot` 开启时加载/热更新后串行队列跑一次 `gc --apply`（读 `snapshotRetentionDays`） |
+| `recovered-prompts/` | **已落地**：`turn/start` 尽力落盘用户提示；`undo-to --apply` 刷新；供复制重发 |
+| GUI「变更与回滚」时间线预览 | **未实现**（设置页已可编辑阶段 B 字段，并显示影子库对象数/边界数只读概览） |
 | 边界条件加固（`test/snapshot-edge.mjs`） | **12 条用例全通过**：pathspec 特殊字符、批量 rename、空文件/无尾换行/BOM/二进制字节保真、Windows 大小写别名、文件 ↔ 目录类型变化 fail-closed、预算边界、恢复对象超限不搬走原文件、归属不越根、盘点未扫完即拒绝、自动排除只剔超限项、根不可读 fail-closed |
 
 B3 阶段历史验收（2026-10-11）：`node tools/verify.mjs --pkg dsh-audit-rollback` 47/47 通过，`node scripts/check-manifest.mjs` 通过。CLI 端到端已在临时账本上实跑：`snapshot list` / `snapshot show` / `diff` / `undo-to`（dry-run）/ `undo-to --apply` / `redo --apply` / `gc` 均退出码 `0`；无边界轮次退出码 `4`、无 `redo` 记录退出码 `5`。当前 B2b 已接入自动边界捕获；`gitSnapshot` 默认仍为 `false`，关闭时不触碰阶段 B 路径。部署当前插件并显式开启后，才会在新步/轮边界写入 `snapshot`/`attribution`；旧会话账本不会自动补生成边界快照。自动接线已通过隔离测试，真实宿主效果尚待部署验收。
@@ -157,7 +161,7 @@ B3 阶段历史验收（2026-10-11）：`node tools/verify.mjs --pkg dsh-audit-r
 
 `undo-to <sessionId> <turn> [--step <n>]`：
 
-- **边界** = 该 `(turn, step)` 的 `phase: 'start'` 快照；缺 `--step` 时退化到该轮最早的步级 start，再退化到轮级 `turn/start`；三档都缺 → 退出码 `4`。
+- **边界** = 该 `(turn, step)` 的 `phase: 'start'` 快照。显式 `--step N` 只接受精确命中，缺失 → 退出码 `4`（不会静默拓宽到更早步）。缺 `--step` 时才退化到该轮最早的步级 start，再退化到轮级 `turn/start`；都缺 → 退出码 `4`。
 - **只回退"边界之后被归属的路径"**（该步及其后所有轮 `attribution` 条目 `paths` 的并集）：
   - 路径在边界 tree 中存在 → 恢复为边界内容；
   - 路径在边界处不存在（边界后被创建）→ 先备份进 `trash/` 再移除；
@@ -191,14 +195,14 @@ B3 阶段历史验收（2026-10-11）：`node tools/verify.mjs --pkg dsh-audit-r
 
 ### 停止联动
 
-「停止」由 DSH 核心提供（取消在飞轮次、终止工具、杀后台作业），本包**不重复实现停止**，只保证停止之后可恢复：轮次被中断时固化 `abort` 条与中断点快照；`rollbackOnAbort` 的契约档位为 `off` / `prompt` / `auto`，默认 **`prompt`**——只在会话里提示一条回滚命令，不改文件，`auto` 必须显式开启。该联动**尚未接线**：`rollbackOnAbort` 已是设置页可编辑字段，但目前只落配置与展示，读取它的联动逻辑尚未实现。
+「停止」由 DSH 核心提供（取消在飞轮次、终止工具、杀后台作业），本包**不重复实现停止**，只保证停止之后可恢复：会话销毁且本轮未正常结束时固化 `abort` 条，并按 `rollbackOnAbort` 联动——默认 **`prompt`** 写日志与账本 note（给出离线 `undo` / `undo-to`），**不改文件**。会话内自动回滚会破坏 DSH session epoch，故配置里的 `auto` 运行时降级为 `prompt`；真正改文件请用离线 CLI。
 
 ### 限制与降级
 
 - **不是事务、不是备份**：快照是尽力而为的便利能力，回滚会覆盖归属集合内路径的当前内容，动手前先看预览。
-- **会话消息本身无法回退**：DSH 会话是 append-only 事件流，回退消息需要上游提供 `session.revert(fromSeq)` 之类的一致性接口，本包只记录提案、不绕过。当前的降级方案是"文件回到边界 + 被回滚轮次的提示文本可复制重发"（契约把提示文本放在 `<stateDir>/recovered-prompts/<sessionId>-t<turn>.txt`，尚未落地）。
+- **会话消息本身无法回退**：DSH 会话是 append-only 事件流，回退消息需要上游提供 `session.revert(fromSeq)` 之类的一致性接口，本包只记录提案、不绕过。降级方案是"文件回到边界 + 被回滚轮次的提示文本可复制重发"：提示落在 `<stateDir>/recovered-prompts/<sessionId>-t<turn>.txt`（`turn/start` 尽力写入，`undo-to --apply` 刷新）；GUI「复制该提示」按钮仍属 B4。
 - 影子库对象包含工作区文件的**完整内容**，与 `objects/` 同级敏感，按同等保密要求管理。
-- 对象与 ref 目前**没有自动清理**，需手动 `audit-rollback gc`：默认只打印计划（`--keep-days` 默认 14 天；对应配置字段 `snapshotRetentionDays` 已存在，但 CLI 尚未读取、仍用内置默认 14），`--apply` 才删除到期的 `refs/dsh/*` 并对影子库跑 `gc --prune=now`，不碰阶段 A 的 `objects/`。
+- 对象与 ref 目前**没有自动清理**，需手动 `audit-rollback gc`：默认只打印计划；`--keep-days` 默认取 `plugin-prefs.json` 里的 `snapshotRetentionDays`（插件按配置落盘；无 prefs 时 14），显式传参可覆盖；`--apply` 才删除到期的 `refs/dsh/*` 并对影子库跑 `gc --prune=now`，不碰阶段 A 的 `objects/`。
 - 超预算、git 不可用与超时都只写 `note` 与告警并降级，不改变工具调用结果；`tools/pre-execute` 与 `fs/*-intent` 内不做 git 调用与目录遍历。
 - **环境性失败会熔断**：`GIT_UNAVAILABLE`、`INIT_FAILED`、`WORKTREE_MISMATCH`、`SCAN_UNREADABLE`、`TIMEOUT`、`OVER_BUDGET`、`SCAN_INCOMPLETE` 首次出现即写一条 `note` 并停止后续尝试（直到插件重载），避免每个边界都重试与重复告警；熔断原因在设置页「熔断原因」可见。
 - **自动排除可见**：预算触发自动排除最重的超限顶层项时，会写 `note` 并在设置页「自动排除的顶层项」显示——这代表该次快照的覆盖面已缩小。

@@ -280,16 +280,8 @@ try {
     assert.throws(() => existingPathGuards(join(stateDir, 'no-such-dir', 'x.json')), /ANCESTOR_MISSING/)
   })
 
-  // 2026-10-05 复核实证（N9）：HIGH-5 跳过基线比对后暴露的新错误 ——
-  // g.first 是首个 before、g.last 是末个 after，跨轮时二者不同轮。
-  // turn1 在不存在的目录下建文件、turn2 编辑它 → before.existed=false 却拿
-  // turn2 的 after 相比，changeType 报 created、action 说「撤回创建」，
-  // restore 真把含最新内容的文件删掉。必须拒绝并报 CREATED_IN_EARLIER_TURN。
-  // 2026-10-05 第三轮复核实证（第三轮 HIGH-1）：N9 判据挂在 beforeBaselineEmpty
-  //（要求 guards 为空）上，只覆盖了「新建目录」；**在已存在目录里新建文件**
-  // 时 probeFile 返回完整非空 guards，判据根本不触发 ——
-  // changeType 报 created、action 说「撤回创建」、nonce 已签发，
-  // restore 真把含两轮后续工作的文件删掉。第三轮实测三轮编辑，文件被删。
+  // 跨轮创建+编辑：恢复目标改为「最近完整轮」的 before（不是首轮 absent 前像），
+  // 因此不得显示「撤回创建」、不得把文件整段删掉；应可恢复到最近编辑前内容。
   await test('MEDIUM-7b cross-turn create with EXISTING parent dir', async () => {
     const dir = join(root, 'medium7b'); mkdirSync(dir)
     const stateDir = join(dir, 'state'); initState(stateDir)
@@ -304,7 +296,7 @@ try {
     const b1 = capturePath(stateDir, { session: sessionId, turn: 1, path: file, phase: 'before', tool: 'write', callId: 'c1', maxBytes: 65536, turnState: ts1 })
     assert.equal(b1.existed, false, 'before 声称文件原本不存在')
     assert.ok(Array.isArray(b1.guards) && b1.guards.length > 0,
-      `祖先齐全时 guards 必须非空（这是第三轮 HIGH-1 的触发条件），实际 ${b1.guards.length}`)
+      `祖先齐全时 guards 必须非空，实际 ${b1.guards.length}`)
     writeFileSync(file, 'v1')
     capturePath(stateDir, { session: sessionId, turn: 1, path: file, phase: 'after', maxBytes: 65536, turnState: ts1 })
     appendEntry(stateDir, { kind: 'turn/end', session: sessionId, turn: 1, captured: 1 })
@@ -323,17 +315,23 @@ try {
     const { rows } = await api.changedFiles({ sessionId })
     const row = rows.find(r => r.path === file)
     assert.ok(row, '该文件必须出现在列表里')
-    assert.equal(row.canRestore, false, `父目录已存在时的跨轮创建不得可回滚（实际 reason=${row.reason}）`)
-    assert.equal(row.reason, 'CREATED_IN_EARLIER_TURN', `应报 CREATED_IN_EARLIER_TURN（实际 ${row.reason}）`)
+    assert.equal(row.canRestore, true, `跨轮编辑应可恢复最近完整轮前像（实际 reason=${row.reason}）`)
+    assert.ok(!row.reason, `reason 应为空（实际 ${row.reason}）`)
     assert.equal(row.changeType, 'modified', 'changeType 应为 modified 而非 created')
+    assert.equal(row.restoreTurn, 3, '恢复目标应为第 3 轮 before（v2）')
+    assert.equal(row.preImage?.existed, true, '最近完整轮前像应存在（不是首轮 absent）')
     const previewView = await api.preview({ sessionId, entryId: row.entryId })
-    assert.equal(previewView.nonce, null, '不得签发预览票据')
-    assert.equal(previewView.action, '恢复首个捕获前像（保留当前文件备份）', '不得显示「撤回创建」')
-    // 端到端：文件必须还在，内容是三轮里最新的
-    assert.equal(readFileSync(file, 'utf8'), 'v3-LATEST-WORK', '文件内容未被触碰')
+    assert.ok(previewView.nonce, '应签发预览票据')
+    assert.equal(previewView.action, '恢复第 3 轮前像（保留当前文件备份）', '不得显示「撤回创建」')
+    assert.match(previewView.diffBasis, /最近完整轮次/)
+    const receipt = await api.restore({
+      sessionId, entryId: row.entryId, nonce: previewView.nonce, expectedCurrentHash: previewView.expectedCurrentHash,
+    })
+    assert.equal(receipt.applied, true)
+    assert.equal(readFileSync(file, 'utf8'), 'v2-EDITED-WORK', '应恢复到第 3 轮编辑前内容，不得删文件')
   })
 
-  await test('MEDIUM-7 cross-turn create must not offer to undo the creation', async () => {
+  await test('MEDIUM-7 cross-turn create restores last complete turn before', async () => {
     const dir = join(root, 'medium7'); mkdirSync(dir)
     const stateDir = join(dir, 'state'); initState(stateDir)
     const sessionId = 'medium7-session'
@@ -362,17 +360,20 @@ try {
     const { rows } = await api.changedFiles({ sessionId })
     const row = rows.find(r => r.path === file)
     assert.ok(row, '该文件必须出现在列表里')
-    assert.equal(row.canRestore, false, `跨轮创建不得可回滚（实际 reason=${row.reason}）`)
-    assert.equal(row.reason, 'CREATED_IN_EARLIER_TURN', `应报 CREATED_IN_EARLIER_TURN（实际 ${row.reason}）`)
+    assert.equal(row.canRestore, true, `跨轮编辑应可恢复最近完整轮前像（实际 reason=${row.reason}）`)
+    assert.ok(!row.reason, `reason 应为空（实际 ${row.reason}）`)
     assert.equal(row.changeType, 'modified', 'changeType 应为 modified 而非 created')
-    // preview 不得签发票据：canRestore=false 的条目只返回只读视图，nonce 必须为 null
-    // （restore 凭 nonce 生效，没有票据就动不了文件）。
+    assert.equal(row.restoreTurn, 2)
     const previewView = await api.preview({ sessionId, entryId: row.entryId })
-    assert.equal(previewView.nonce, null, '不可回滚的条目不得签发预览票据（nonce 必须为 null）')
-    assert.equal(previewView.canRestore, false)
-    assert.equal(previewView.action, '恢复首个捕获前像（保留当前文件备份）',
+    assert.ok(previewView.nonce, '应签发预览票据')
+    assert.equal(previewView.canRestore, true)
+    assert.equal(previewView.action, '恢复第 2 轮前像（保留当前文件备份）',
       '跨轮创建不得显示「撤回创建」')
-    assert.equal(readFileSync(file, 'utf8'), 'v2-edited-important', '文件内容未被触碰')
+    const receipt = await api.restore({
+      sessionId, entryId: row.entryId, nonce: previewView.nonce, expectedCurrentHash: previewView.expectedCurrentHash,
+    })
+    assert.equal(receipt.applied, true)
+    assert.equal(readFileSync(file, 'utf8'), 'v1', '应恢复到第 2 轮编辑前内容，不得删文件')
   })
 
   // 端到端：同轮修改一条真实链路 —— 捕获 → 列出 → 预览出票据 → 确认恢复 →

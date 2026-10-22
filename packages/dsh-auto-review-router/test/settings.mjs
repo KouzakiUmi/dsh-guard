@@ -75,10 +75,18 @@ for (const language of ['zh', 'en']) {
   // 于是里面的 ReferenceError 一直没被任何测试发现。
   const grantCalls = []
   let grantList = [{ dir: 'D:\\proj', opClass: 'edit', tool: 'edit', at: 1, useCount: 3 }]
-  const grants = async (revoke) => {
-    grantCalls.push(revoke)
-    if (revoke) grantList = []
-    return { available: true, reason: null, revoked: revoke === true, grants: grantList.map(g => ({ ...g })) }
+  let revokeMode = 'ok'
+  const grants = async (request) => {
+    grantCalls.push(request)
+    const revoke = request === true || (request && typeof request === 'object' && request.revoke === true)
+    if (revoke) {
+      if (revokeMode === 'fail') {
+        return { available: true, reason: 'revoke-failed', revoked: false, grants: grantList.map(g => ({ ...g })) }
+      }
+      grantList = []
+      return { available: true, reason: null, revoked: true, grants: [] }
+    }
+    return { available: true, reason: null, revoked: false, grants: grantList.map(g => ({ ...g })) }
   }
   const render = () => { cursor = 0; tree = ui.RouterPage({ call, settings, loadCatalog, grants, t }); for (const effect of pendingEffects.splice(0)) effect(); return tree }
   const walk = node => node && typeof node === 'object' ? [node, ...node.children.flatMap(walk)] : []
@@ -98,6 +106,7 @@ for (const language of ['zh', 'en']) {
   assert.ok(text(tree).includes(t('grantsTitle')), '必须渲染已授权目录区块')
   assert.ok(text(tree).includes('D:\\proj'), `必须列出已授权目录：${text(tree)}`)
   assert.ok(text(tree).includes(t('grantsEdit')), '必须标明操作类别')
+  assert.ok(button('grantsRevokeOne'), '每条授权必须有单条撤销按钮')
   // 撤销必须二次确认：第一次点击只展开确认，不得直接撤销。
   const revokeButton = button('grantsRevoke')
   assert.ok(revokeButton, '有授权时必须提供撤销按钮')
@@ -107,10 +116,26 @@ for (const language of ['zh', 'en']) {
   button('grantsRevokeCancel').props.onClick(); render()
   assert.ok(button('grantsRevoke'), '取消后回到初始状态')
   assert.deepEqual(grantCalls, [false], '取消不得撤销')
+  // 先测失败路径（列表仍在），再测成功清空——假 React hook 槽位不会因 remount 重置。
+  // 失败时确认框保持打开（可立刻重试），成功后才收起。
+  revokeMode = 'fail'
   button('grantsRevoke').props.onClick(); render()
   button('grantsRevokeConfirm').props.onClick(); await flush()
-  assert.deepEqual(grantCalls, [false, true], '确认后才真正撤销')
+  assert.equal(grantCalls.length, 2, '确认后才真正撤销')
+  assert.equal(grantCalls[0], false)
+  assert.equal(grantCalls[1]?.revoke, true)
+  assert.ok(text(tree).includes(t('grantsRevokeFailed')), `撤销失败必须提示：${text(tree)}`)
+  assert.ok(text(tree).includes('D:\\proj'), '撤销失败后仍须显示原授权目录')
+  assert.equal(grantList.length, 1, '失败路径不得清空宿主侧列表')
+  assert.ok(button('grantsRevokeConfirm'), '失败后确认框应仍可重试')
+
+  revokeMode = 'ok'
+  button('grantsRevokeConfirm').props.onClick(); await flush()
+  assert.equal(grantCalls.length, 3, '成功撤销再发一次 revoke')
+  assert.equal(grantCalls[2]?.revoke, true)
   assert.ok(text(tree).includes(t('grantsEmpty')), '撤销后显示为空')
+  assert.ok(button('grantsRevokeOne') === undefined || grantList.length === 0, '清空后单条撤销按钮应消失')
+
   input('enabled').props.onChange({ target: { checked: true } }); render()
   assert.equal(button('save').props.disabled, false)
   button('cancel').props.onClick(); render()
